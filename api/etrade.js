@@ -12,6 +12,7 @@
 
 import crypto from "crypto";
 import { authorize } from "./_lib/auth.js";
+import { buildEtradeAuthorizeUrl } from "./_lib/etradeAuthorizeUrl.js";
 
 const ETRADE_BASE     = "https://api.etrade.com";
 const APP_URL         = "https://options-tracker-five.vercel.app";
@@ -302,7 +303,7 @@ export default async function handler(req, res) {
 
       await saveTokens({ requestToken, requestTokenSecret: requestSecret, stage: "pending" });
       await logAuthAttempt({ action: "auth_start", success: true });
-      const authorizeUrl = `https://us.etrade.com/e/t/etws/authorize?key=${CONSUMER_KEY}&token=${requestToken}`;
+      const authorizeUrl = buildEtradeAuthorizeUrl(CONSUMER_KEY, requestToken);
       return res.status(200).send(`
         <html><body style="font-family:monospace;background:#0d1117;color:#e6edf3;padding:40px;max-width:600px">
           <h2 style="color:#4fc3f7">ETrade Authorization</h2>
