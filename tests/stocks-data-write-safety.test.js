@@ -114,11 +114,13 @@ describe("client — watchlist saves (same silent-catch class) report failures a
 });
 
 describe("client — Skynet master kill-switch does not flip on a failed save", () => {
-  const toggle = between("const v = !on;", "setMasterCtrl(p => ({ ...p, master_enabled: v }));");
+  // The write itself (error AND zero-row detection) lives in src/lib/skynetControls.js and is
+  // tested in tests/skynet-master-switch.test.js; here we pin the header button's handling.
+  const toggle = between("const v = !on;", "setMasterCtrl(p => ({ ...p, master_enabled: result.enabled }));");
 
-  it("negative — checks the update's error and returns before changing on-screen state", () => {
-    expect(toggle).toContain("const { error: masterErr } = await supabase.from(\"skynet_controls\")");
-    expect(toggle).toContain("if (masterErr)");
+  it("negative — verifies the write result and returns before changing on-screen state", () => {
+    expect(toggle).toContain("await writeMasterSwitch(supabase, masterCtrl.id, v)");
+    expect(toggle).toContain("if (!result.ok)");
     expect(toggle).toContain("return;");
   });
 
