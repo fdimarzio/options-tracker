@@ -7,6 +7,7 @@ import { computeClosePnl } from "./lib/pnl.js";
 import { computeOrigDte, isLeapOrigDte } from "./lib/leapGuard.js";
 import { computeAnnualizedReturn } from "./lib/annualizedReturn.js";
 import { patchStocksData, loadStocksDataChecked, setTickerFields, setCashField, describeSupabaseError } from "./lib/stocksDataStore.js";
+import { writeMasterSwitch } from "./lib/skynetControls.js";
 import { loadUserSettingsChecked, saveUserSetting, mergeUserSettings, isUserSettingField } from "./lib/stockUserSettings.js";
 import { isOwned, sharesByBroker, mergeServerHoldings } from "./lib/ownership.js";
 
@@ -1463,8 +1464,15 @@ function SignalRulesModal({ supabase, onClose, inline = false }) {
                 <input type="checkbox" checked={sc.master_enabled!==false}
                   onChange={async e=>{
                     const v=e.target.checked;
-                    await supabase.from("skynet_controls").update({master_enabled:v,updated_at:new Date().toISOString()}).eq("id",sc.id);
-                    setSkynetCtrl(p=>({...p,master_enabled:v}));
+                    // Flip on-screen state only if the database really accepted the change (RLS can
+                    // "succeed" with 0 rows). On failure the controlled checkbox snaps back.
+                    const result = await writeMasterSwitch(supabase, sc.id, v);
+                    if (!result.ok) {
+                      console.error("[skynet] master switch save failed:", result);
+                      alert(`NOT SAVED (Skynet master switch): ${result.message}. The switch was NOT changed — automation is still ${sc.master_enabled===false ? "DISABLED" : "ENABLED"}.`);
+                      return;
+                    }
+                    setSkynetCtrl(p=>({...p,master_enabled:result.enabled}));
                   }} id="sc-master" style={{width:16,height:16,cursor:"pointer"}}/>
                 <label htmlFor="sc-master" style={{fontSize:11,fontWeight:700,fontFamily:"monospace",cursor:"pointer",color:sc.master_enabled===false?"#ff4560":"#00ff88"}}>
                   {sc.master_enabled===false ? "🔴 ALL AUTOMATION OFF (master switch)" : "🟢 SKYNET AUTOMATION ENABLED (master switch)"}
@@ -7088,13 +7096,13 @@ ${JSON.stringify(summary, null, 1)}`;
                   if (!v || window.confirm("Re-enable ALL Skynet automation (auto-STO, auto-BTC, expiry protection, chase)?")) {
                     // The master switch gates ALL automated order placement: only flip the
                     // on-screen state if the database actually accepted the change.
-                    const { error: masterErr } = await supabase.from("skynet_controls").update({ master_enabled: v, updated_at: new Date().toISOString() }).eq("id", masterCtrl.id);
-                    if (masterErr) {
-                      console.error("[skynet] master switch save failed:", masterErr);
-                      setSaveError(`NOT SAVED (Skynet master switch): ${describeSupabaseError(masterErr)}. The switch was NOT changed — automation is still ${on ? "ENABLED" : "DISABLED"}.`);
+                    const result = await writeMasterSwitch(supabase, masterCtrl.id, v);
+                    if (!result.ok) {
+                      console.error("[skynet] master switch save failed:", result);
+                      setSaveError(`NOT SAVED (Skynet master switch): ${result.message}. The switch was NOT changed — automation is still ${on ? "ENABLED" : "DISABLED"}.`);
                       return;
                     }
-                    setMasterCtrl(p => ({ ...p, master_enabled: v }));
+                    setMasterCtrl(p => ({ ...p, master_enabled: result.enabled }));
                   }
                 }}
                 title={on ? "Skynet automation ON — click to KILL all auto-trading" : "Skynet automation OFF — click to re-enable"}
