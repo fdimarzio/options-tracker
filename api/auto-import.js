@@ -667,6 +667,7 @@ async function postAssignmentShares(option, row) {
   try {
     await sbPost("stock_transactions", row, "resolution=ignore-duplicates");
   } catch(e) {
+    if (e.message?.includes("23505")) return; // already recorded, e.g. by an overlapping run
     await sbPatch("contracts", option.id, {
       status: "Open", cost_to_close: null, close_date: null, profit: null, profit_pct: null,
       exercised: "No", close_method: null, days_held: null, notes: option.notes ?? null,
@@ -1295,6 +1296,7 @@ export default async function handler(req, res) {
   }
 
   // ── RUN auto-import pipeline ────────────────────────────────────────────────
+  let alreadyFailing = false; // the previous run ended in error
   try {
     const today = new Date().toLocaleString("en-CA", { timeZone: "America/New_York" }).slice(0, 10);
 
@@ -1316,6 +1318,7 @@ export default async function handler(req, res) {
     // unimplemented follow-up.
     const heartbeatRows = await sbGet(`ecosystem_heartbeat?select=agent_name,last_run_at,status&agent_name=in.(auto-import,${IMPORT_BROKERS.map(brokerWindowAgent).join(",")})`);
     if (!Array.isArray(heartbeatRows)) throw new Error(`window lookup failed: ${JSON.stringify(heartbeatRows)}`);
+    alreadyFailing = heartbeatRows.some(r => r.agent_name === "auto-import" && r.status === "error");
     const sinceDateParam = req.query.sinceDate ? new Date(`${req.query.sinceDate}T00:00:00.000Z`) : null;
     const reconcileSince = Object.fromEntries(IMPORT_BROKERS.map(broker => [broker,
       (sinceDateParam && !isNaN(sinceDateParam.getTime()))
@@ -1341,11 +1344,17 @@ export default async function handler(req, res) {
       headers: { ...sbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
       body: JSON.stringify(row),
     }).catch(e => console.warn("[heartbeat] write failed:", e.message));
-    // No last_run_at: this records the failure without moving any window.
-    const reportFailures = () => writeHeartbeat({ agent_name: "auto-import", status: "error", notes: `failed: ${failures.join(", ")}`, updated_at: new Date().toISOString() });
+    // No last_run_at: this records the failure without moving any window. The alert
+    // goes out once, when the importer starts failing — held records age out of the
+    // fetch windows, so a lasting failure must not be silent.
+    const reportFailures = async () => {
+      await writeHeartbeat({ agent_name: "auto-import", status: "error", notes: `failed: ${failures.join(", ")}`, updated_at: new Date().toISOString() });
+      if (alreadyFailing) return;
+      await sendPushover("⚠ Auto-Import Incomplete", `Will retry. Failed: ${failures.join(", ")}`, `${APP_URL}/?tab=import`, 1).catch(()=>{});
+    };
     // A clean run with no option record clears an earlier error, window untouched.
     const clearError = async () => {
-      if (!heartbeatRows.some(r => r.agent_name === "auto-import" && r.status === "error")) return;
+      if (!alreadyFailing) return;
       await writeHeartbeat({ agent_name: "auto-import", status: "ok", notes: "recovered", updated_at: new Date().toISOString() });
     };
 
@@ -1784,7 +1793,7 @@ export default async function handler(req, res) {
         anomalyRows.length = 0; // cannot de-duplicate; the records come back next run
       }
       const existingAnomalies = Array.isArray(anomalyLookup) ? anomalyLookup : [];
-      const existingIds =new Set(existingAnomalies.map(r => r.schwab_transaction_id));
+      const existingIds = new Set(existingAnomalies.map(r => r.schwab_transaction_id));
       const existingFingerprints = new Set(existingAnomalies.map(anomalyFingerprint));
 
       // partial_fill_needs_review: Schwab can reissue a new transaction ID (and a slightly
@@ -2056,7 +2065,8 @@ export default async function handler(req, res) {
       headers: { ...sbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
       body: JSON.stringify({ agent_name: "auto-import", status: "error", notes: err.message, updated_at: new Date().toISOString() }),
     }).catch(()=>{});
-    await sendPushover("❌ Auto-Import Failed", err.message, `${APP_URL}/?tab=import`, 1).catch(()=>{});
+    // Once per failure streak: a held window can hit the same error every 5 minutes.
+    if (!alreadyFailing) await sendPushover("❌ Auto-Import Failed", err.message, `${APP_URL}/?tab=import`, 1).catch(()=>{});
     return res.status(500).json({ error: err.message });
   }
 }

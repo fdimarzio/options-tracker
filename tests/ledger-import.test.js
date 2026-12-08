@@ -20,6 +20,7 @@ const reset = () => {
     windows: { "auto-import": { agent_name: "auto-import", last_run_at: BEFORE, status: "ok" } },
     schwab: [], etrade: [], ledger: [], contracts: [], anomalies: [], writes: [], prices: {},
     down: new Set(), // names of the requests that currently fail
+    pushes: [],      // notification titles
     etradeEmpty: false, etradeIdSuffix: "",
   };
 };
@@ -60,6 +61,7 @@ async function fakeFetch(url, opts = {}) {
     if (table === "stock_transactions") {
       if (method === "POST") {
         if (S.down.has("shareWrite") && body.contract_id) return failed();
+        if (S.down.has("shareDuplicate") && body.contract_id) return reply({ code: "23505" }, 409);
         const clash = body.schwab_transaction_id && S.ledger.some(r => r.schwab_transaction_id === body.schwab_transaction_id);
         if (clash) return q.includes("on_conflict") ? reply([], 201) : reply({ code: "23505" }, 409);
         S.ledger.push(body);
@@ -72,6 +74,7 @@ async function fakeFetch(url, opts = {}) {
     if (table === "contracts") {
       if (method === "POST") { const row = { id: S.contracts.length + 1, ...body }; S.contracts.push(row); return reply([row], 201); }
       if (method === "PATCH") {
+        if (S.down.has("contractUpdate")) return failed();
         const id = +u.searchParams.get("id").replace("eq.", "");
         Object.assign(S.contracts.find(c => c.id === id) || {}, body);
         return reply([{}]);
@@ -111,6 +114,8 @@ async function fakeFetch(url, opts = {}) {
       .filter(x => x.transactionDate >= from)
       .map(x => ({ ...x, transactionId: `${x.transactionId}${S.etradeIdSuffix}` })) } });
   }
+
+  if (u.host === "api.pushover.net") { S.pushes.push(body.title); return reply({}); }
 
   throw new Error(`unexpected request to ${u.host}`);
 }
@@ -432,6 +437,14 @@ describe("auto-import — assignment lookup failure", () => {
     expect(S.contracts[0].status).toBe("Closed");
   });
 
+  it("a duplicate share row (overlapping run) does not reopen the contract", async () => {
+    assignedBuy();
+    S.down.add("shareDuplicate");
+    const out = await run();
+    expect(S.contracts[0].status).toBe("Closed");
+    expect(out.failures).toBeUndefined();
+  });
+
   it("a failed window lookup stops the run instead of assuming there is no window", async () => {
     S.schwab = [optionOpen(100)];
     S.down.add("windowLookup");
@@ -583,5 +596,30 @@ describe("auto-import — runs with no option activity", () => {
     expect(types()).toEqual(["BUY", "SELL"]);
     expect(out.failures).toBeUndefined();
     expect(S.contracts[0].status).toBe("Open");
+  });
+});
+
+describe("auto-import — alerting on a held import", () => {
+  beforeEach(() => { vi.stubEnv("PUSHOVER_API_TOKEN", "t"); vi.stubEnv("PUSHOVER_USER_KEY", "u"); });
+  afterAll(() => { vi.stubEnv("PUSHOVER_API_TOKEN", ""); vi.stubEnv("PUSHOVER_USER_KEY", ""); });
+
+  it("alerts once per failure streak, not on every retry", async () => {
+    S.contracts = [openPut()];
+    S.schwab = [stockTrade(5, -10000, 100)];
+    S.down.add("openOptions");
+    await run();
+    await run();
+    await run();
+    expect(S.pushes).toEqual(["⚠ Auto-Import Incomplete"]);
+  });
+
+  it("a run that crashes repeatedly also alerts once", async () => {
+    S.contracts = [{ id: 1, stock: "QRS", type: "Call", opt_type: "STO", status: "Open", strike: 110, qty: 1, expires: "2026-08-21", account: "Schwab 0000", premium: 100, date_exec: "2026-07-01" }];
+    S.schwab = [expiryNotice(201)];
+    S.down.add("contractUpdate");
+    await run();
+    await run();
+    expect(S.pushes).toEqual(["❌ Auto-Import Failed"]);
+    expectNoWindowMoved();
   });
 });
