@@ -60,6 +60,8 @@ async function fakeFetch(url, opts = {}) {
     }
     if (table === "stock_transactions") {
       if (method === "POST") {
+        // The real table: symbol, transaction_type and asset_type are NOT NULL.
+        if (!body.symbol || !body.transaction_type || !body.asset_type) return reply({ code: "23502" }, 400);
         if (S.down.has("shareWrite") && body.contract_id) return failed();
         if (S.down.has("shareDuplicate") && body.contract_id) return reply({ code: "23505" }, 409);
         const clash = body.schwab_transaction_id && S.ledger.some(r => r.schwab_transaction_id === body.schwab_transaction_id);
@@ -621,5 +623,113 @@ describe("auto-import — alerting on a held import", () => {
     await run();
     expect(S.pushes).toEqual(["❌ Auto-Import Failed"]);
     expectNoWindowMoved();
+  });
+});
+
+describe("auto-import — records with no symbol", () => {
+  // The shape of E*TRADE's documented cash transfer: empty product, zero quantity
+  const bare = (id, transactionType = "Transfer", { amount = -1000, quantity = 0, product = {} } = {}) => ({
+    transactionId: id, transactionType, amount, accountId: "227156917", description: "ACH TEST",
+    transactionDate: Date.parse("2026-07-14T16:00:00Z"),
+    brokerage: { product, quantity, price: 0, fee: 0, settlementCurrency: "USD" },
+  });
+  const shapes = { "empty product": {}, "blank product": "", "missing product": null };
+  const savedAsCash = ["Dividend", "Interest", "Transfer", "Journal", "Wire", "Contribution", "Distribution", "Fee", "Tax", "Other"];
+
+  for (const type of savedAsCash) {
+    for (const [shape, product] of Object.entries(shapes)) {
+      it(`ETrade ${type} with ${shape} is saved as cash and holds nothing`, async () => {
+        S.etrade = [bare(1, type, { product })];
+        const out = await run();
+        expect(out.failures).toBeUndefined();
+        expect(S.ledger).toHaveLength(1);
+        expect(S.ledger[0]).toMatchObject({ symbol: "CASH", asset_type: "CASH", quantity: null, price: null, net_amount: -1000 });
+        expect(S.anomalies).toHaveLength(0);
+      });
+    }
+  }
+
+  it("saves a transfer with no brokerage block at all", async () => {
+    const record = bare(1);
+    delete record.brokerage;
+    S.etrade = [record];
+    expect((await run()).failures).toBeUndefined();
+    expect(S.ledger[0]).toMatchObject({ symbol: "CASH", asset_type: "CASH" });
+  });
+
+  it("no longer holds the option windows", async () => {
+    S.etrade = [bare(1), etradeOption(2)];
+    const out = await run();
+    expect(out.failures).toBeUndefined();
+    expect(out.committed).toBe(1);
+    expectAllWindowsAt(NOW);
+  });
+
+  it("does not store the transfer twice when ETrade re-posts it under a new id", async () => {
+    S.etrade = [bare(1)];
+    await run();
+    S.etradeIdSuffix = "9";
+    await run();
+    expect(S.ledger).toHaveLength(1);
+  });
+
+  it("keeps two identical transfers from the same day", async () => {
+    S.etrade = [bare(1), bare(2)];
+    await run();
+    expect(S.ledger).toHaveLength(2);
+  });
+
+  for (const [type, quantity] of [["Bought", 10], ["Sold", -10], ["Bought", 0], ["Transfer", 25], ["Other", 0.5]]) {
+    it(`sends an ETrade ${type} of ${quantity} shares with no symbol to review, not the ledger`, async () => {
+      S.etrade = [bare(1, type, { quantity })];
+      const out = await run();
+      expect(out.failures).toBeUndefined();
+      expect(S.ledger).toHaveLength(0);
+      expect(S.anomalies).toHaveLength(1);
+      // qty is an integer column, so a fractional share count must stay out of it
+      expect(S.anomalies[0]).toMatchObject({ anomaly_type: "equity_trade_unparsed", qty: 0, premium: -1000 });
+      expect(S.anomalies[0].raw.brokerage.quantity).toBe(quantity);
+    });
+  }
+
+  it("flags a second symbol-less share record the same day, and each one only once", async () => {
+    S.etrade = [bare(1, "Sold", { amount: 500, quantity: 5 })];
+    await run();
+    S.etrade.push(bare(2, "Sold", { amount: 700, quantity: 7 }));
+    await run();
+    await run();
+    expect(S.anomalies.map(a => a.premium)).toEqual([500, 700]);
+  });
+
+  it("leaves a record that has a symbol exactly as before", async () => {
+    S.etrade = [etradeDividend(1)];
+    await run();
+    expect(S.ledger[0]).toMatchObject({ symbol: "ABC", asset_type: "EQ", transaction_type: "DIVIDEND" });
+  });
+
+  const schwabTypes = ["RECEIVE_AND_DELIVER", "ACH_RECEIPT", "ACH_DISBURSEMENT", "CASH_RECEIPT", "ELECTRONIC_FUND", "WIRE_OUT",
+    "WIRE_IN", "JOURNAL", "MEMORANDUM", "MARGIN_CALL", "MONEY_MARKET", "SMA_ADJUSTMENT"];
+  for (const type of schwabTypes) {
+    it(`Schwab ${type} with no symbol is saved as cash, or reviewed if a security moved`, async () => {
+      const record = (id, transferItems) => ({ ...cash(id, type, -5, "2026-07-15T14:30:00.000Z", "TEST"), transferItems });
+      S.schwab = [
+        record(1, []),
+        record(2, [{ instrument: { assetType: "CURRENCY" }, amount: -5 }]),
+        record(3, [{ instrument: { assetType: "EQUITY" }, amount: 2 }]),
+      ];
+      const out = await run();
+      expect(out.failures).toBeUndefined();
+      expect(S.ledger.map(r => [r.schwab_transaction_id, r.symbol, r.asset_type, r.quantity])).toEqual([["1", "CASH", "CASH", null], ["2", "CASH", "CASH", null]]);
+      expect(S.anomalies.map(a => a.schwab_transaction_id)).toEqual(["3"]);
+    });
+  }
+
+  it("sends a Schwab trade whose share leg has no symbol to review", async () => {
+    S.schwab = [{ ...stockTrade(1, -500, 100), transferItems: [{ instrument: { assetType: "EQUITY" }, amount: 5, price: 100 }] }];
+    const out = await run();
+    expect(out.failures).toBeUndefined();
+    expect(S.ledger).toHaveLength(0);
+    expect(S.anomalies[0]).toMatchObject({ anomaly_type: "equity_trade_unparsed", premium: -500 });
+    expect(S.anomalies[0].notes).toContain("5 shares");
   });
 });

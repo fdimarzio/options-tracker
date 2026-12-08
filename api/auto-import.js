@@ -299,6 +299,28 @@ const SCHWAB_EQUITY_TYPE_MAP = {
   OTHER:               "OTHER",
 };
 
+// stock_transactions.symbol is NOT NULL, and brokers send money records (transfers,
+// interest, fees) with no symbol. Those take the "CASH" placeholder Schwab's cash
+// rows already use, which the realized-gain queries exclude. A record that moved
+// shares must not be filed as cash, so it goes to import_anomalies for review.
+function withoutSymbol(row, movedShares, tx, dateExec) {
+  if (!movedShares) return { ...row, symbol: "CASH", asset_type: "CASH", quantity: null, price: null };
+  const shares = row.quantity != null ? `${row.quantity} shares, ` : "";
+  return {
+    _anomaly:              true,
+    anomaly_type:          "equity_trade_unparsed",
+    schwab_transaction_id: row.schwab_transaction_id,
+    stock: null, type: null, opt_type: null, strike: null, expires: null,
+    // qty is an integer column and shares can be fractional, so the count goes in
+    // the notes. The amount keeps two such records on one day from looking alike.
+    qty: null, premium: row.net_amount,
+    date_exec:             dateExec,
+    account:               row.account,
+    notes:                 `${row.transaction_type} with no symbol — not saved to the ledger (${shares}$${row.net_amount}, desc: ${row.description || "n/a"})`,
+    raw:                   tx,
+  };
+}
+
 function parseSchwabEquityTx(tx, accountNumber) {
   const items   = tx.transferItems || [];
   // Skip options — already handled by parseSchwabTx
@@ -368,7 +390,7 @@ function parseSchwabEquityTx(tx, accountNumber) {
   const quantity = secLeg ? Math.abs(secLeg.amount || 0) || null : null;
   const price    = secLeg?.price || (quantity && netAmt ? Math.round(Math.abs(netAmt / quantity) * 10000) / 10000 : null);
 
-  return {
+  const ledgerRow = {
     schwab_transaction_id: String(tx.activityId),
     symbol,
     transaction_type: txType,
@@ -381,6 +403,9 @@ function parseSchwabEquityTx(tx, accountNumber) {
     account:          accountNumber ? `Schwab ${String(accountNumber).slice(-4)}` : "Schwab",
     description:      desc,
   };
+  if (symbol) return ledgerRow;
+  const securityLeg = items.find(i => i.instrument?.assetType && i.instrument.assetType !== "CURRENCY");
+  return withoutSymbol({ ...ledgerRow, quantity: Math.abs(securityLeg?.amount || 0) || null }, Boolean(securityLeg), tx, dateExec);
 }
 
 // ETrade transaction types that are NOT options
@@ -414,7 +439,7 @@ function parseEtradeEquityTx(tx) {
   const qty      = br?.quantity ? Math.abs(br.quantity) : null;
   const price    = br?.price    ? Math.round(Math.abs(br.price) * 10000) / 10000 : null;
 
-  return {
+  const ledgerRow = {
     schwab_transaction_id: `etrade_${tx.transactionId}`,
     symbol,
     transaction_type: txType,
@@ -427,6 +452,7 @@ function parseEtradeEquityTx(tx) {
     account,
     description:      tx.description || "",
   };
+  return symbol ? ledgerRow : withoutSymbol(ledgerRow, isTradeRow(ledgerRow) || qty != null, tx, dateExec);
 }
 
 // ── Auto-resolve option assignments ──────────────────────────────────────────
@@ -1415,7 +1441,7 @@ export default async function handler(req, res) {
     // ── Fetch Schwab ──────────────────────────────────────────────────────────
     const schwabTxs       = [];
     const schwabEquityTxs = [];
-    const schwabEquityAnomalies = []; // TRADEs with no recognised security leg (see parseSchwabEquityTx)
+    const equityAnomalies = []; // share records that cannot go in the ledger (see the equity parsers)
     try {
       const token    = await getValidToken();
       const accts    = await fetch(`${SCHWAB_BASE}/trader/v1/accounts/accountNumbers`, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }).then(r => r.json());
@@ -1453,7 +1479,7 @@ export default async function handler(req, res) {
           const txList = Array.isArray(txData) ? txData : (txData?.transactions ?? []);
           txList.forEach(tx => {
             const eq = parseSchwabEquityTx(tx, acct.accountNumber);
-            if (eq?._anomaly) schwabEquityAnomalies.push(eq);
+            if (eq?._anomaly) equityAnomalies.push(eq);
             else if (eq) schwabEquityTxs.push(eq);
           });
         } catch(e) { ledgerDown.add("schwab"); console.warn("[auto-import] Schwab ledger fetch failed:", e.message); }
@@ -1506,7 +1532,8 @@ export default async function handler(req, res) {
         try {
           (await listSince(ledgerSince("etrade"))).forEach(tx => {
             const eq = parseEtradeEquityTx(tx);
-            if (eq) etradeEquityTxs.push(eq);
+            if (eq?._anomaly) equityAnomalies.push(eq);
+            else if (eq) etradeEquityTxs.push(eq);
           });
         } catch(e) { if (tracked) ledgerDown.add("etrade"); warn("ledger", e); }
       }
@@ -1637,7 +1664,7 @@ export default async function handler(req, res) {
 
     const hasNewOptions = allTxs.length > 0;
     const hasNewTrades  = schwabEquityTxs.length + etradeEquityTxs.length > 0;
-    if (!hasNewOptions && !hasNewTrades && !schwabEquityAnomalies.length) {
+    if (!hasNewOptions && !hasNewTrades && !equityAnomalies.length) {
       await notifyLedger();
       // No last_run_at: this reports the failure without moving any window.
       if (failures.length) await reportFailures();
@@ -1653,11 +1680,11 @@ export default async function handler(req, res) {
     const anomalies       = [];
     const committedClosers = {}; // tracks BTC/STC inserts for split fill merging
 
-    // Equity TRADEs with no recognised security leg were collected during the Schwab
-    // fetch above — surface them through the normal anomaly pipeline (saved to
+    // Share records the parsers could not save were collected during the broker
+    // fetches above — surface them through the normal anomaly pipeline (saved to
     // import_anomalies + Pushover) instead of silently dropping them. See
     // parseSchwabEquityTx; this fixes the lost 2026-06-11 PANW/TKO/UPS sells.
-    if (schwabEquityAnomalies.length) anomalies.push(...schwabEquityAnomalies);
+    if (equityAnomalies.length) anomalies.push(...equityAnomalies);
 
     for (const tx of allTxs) {
       // Handle EXPIRED — close the matching STO/BTO with full profit/loss
@@ -1836,7 +1863,7 @@ export default async function handler(req, res) {
 
       // Only notify about genuinely new anomalies
       if (trulyNewAnomalies.length) {
-        const msg = trulyNewAnomalies.map(a => `⚠ ${a.anomaly_type}: ${a.stock} $${a.strike} ${a.type} ${a.expires} (${a.account})`).join("\n");
+        const msg = trulyNewAnomalies.map(a => `⚠ ${a.anomaly_type}: ${a.stock ? `${a.stock} $${a.strike} ${a.type} ${a.expires}` : a.notes} (${a.account})`).join("\n");
         await sendPushover("⚠ Import Anomalies Detected", msg, `${APP_URL}/?tab=import`, 1);
       }
     }
@@ -2078,5 +2105,5 @@ export {
   findAssignedPutForEquityBuy, findAssignedCallForEquitySell, findAssignedOptionForEquityTx,
   isPutPastExpiryITM, isCallPastExpiryITM, isOptionPastExpiryITM,
   buildAssignedOptionClosePatch, makeAssignmentEquityFP, addDaysToDateStr,
-  parseSchwabEquityTx,
+  parseSchwabEquityTx, parseEtradeEquityTx,
 };
