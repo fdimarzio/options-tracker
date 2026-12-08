@@ -838,4 +838,52 @@ describe("auto-import — split fills and ETrade's posted copies", () => {
     expect(lots()).toEqual([[3, "Open", null]]);
     expectNoWindowMoved();
   });
+
+  // A bought option's premium is a debit. The database derives profit as premium +
+  // cost_to_close for BTO, so both lots of a partial close must stay negative.
+  describe("partial close of a bought option", () => {
+    const bought = () => lot({ opt_type: "BTO", premium: -300 });
+    const sell = (id, qty, amount) => fill(id, "Sold To Close", qty, amount);
+    const rows = () => S.contracts.filter(c => c.opt_type === "BTO").map(c => [c.qty, c.status, c.premium, c.cost_to_close ?? null, c.profit ?? null]);
+    const partly = async () => {
+      S.contracts = [bought()];
+      S.etrade = [sell(11, 1, 50)];
+      await run();
+    };
+
+    it("keeps both lots negative", async () => {
+      await partly();
+      expect(rows()).toEqual([[1, "Closed", -100, 50, -50], [2, "Open", -200, null, null]]);
+    });
+
+    it("books a loss when the remaining lot is later sold for less than it cost", async () => {
+      await partly();
+      S.etrade.push(sell(12, 2, 20));
+      await run();
+      expect(rows()[1]).toEqual([2, "Closed", -200, 20, -180]);
+    });
+
+    it("books the same result when both fills arrive together", async () => {
+      S.contracts = [bought()];
+      S.etrade = [sell(11, 1, 50), sell(12, 2, 20)];
+      await run();
+      expect(rows()).toEqual([[1, "Closed", -100, 50, -50], [2, "Closed", -200, 20, -180]]);
+    });
+
+    for (const [name, type] of [["expires worthless", "Option Expired"], ["is exercised", "Option Assigned"]]) {
+      it(`books the remaining premium as a loss when the lot ${name}`, async () => {
+        await partly();
+        S.etrade.push(fill(13, type, 2, 0));
+        await run();
+        expect(rows()[1]).toEqual([2, "Closed", -200, 0, -200]);
+      });
+    }
+
+    it("leaves a sold option's premium positive on both lots", async () => {
+      S.contracts = [lot()];
+      S.etrade = [close(11, 1, 7)];
+      await run();
+      expect(S.contracts.filter(c => c.opt_type === "STO").map(c => [c.premium, c.profit ?? null])).toEqual([[100, 93], [200, null]]);
+    });
+  });
 });

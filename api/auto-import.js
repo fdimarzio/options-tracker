@@ -1133,9 +1133,10 @@ async function commitTx(parsed, matchId, openContracts, stocksData, committedClo
         const closedPrem    = Math.round(parentPrem * (closeQty / parentQty) * 100) / 100;
 
         // ── Close the original row for the qty that was actually closed ────────
+        // Both lots stay signed like the opener: a bought option's premium is a debit (negative)
         await sbPatch("contracts", matchId, {
           qty:           closeQty,
-          premium:       (parent.opt_type === "STO" || parent.opt_type === "BTO") ? closedPrem : -closedPrem,
+          premium:       parent.opt_type === "STO" ? closedPrem : -closedPrem,
           status:        "Closed",
           cost_to_close: costToClose,
           close_date:    parsed.date_exec,
@@ -1166,7 +1167,7 @@ async function commitTx(parsed, matchId, openContracts, stocksData, committedClo
           strike:      parent.strike,
           expires:     parent.expires,
           qty:         remainingQty,
-          premium:     (parent.opt_type === "STO" || parent.opt_type === "BTO") ? remainingPrem : -remainingPrem,
+          premium:     parent.opt_type === "STO" ? remainingPrem : -remainingPrem,
           status:      "Open",
           date_exec:   parent.date_exec,
           account:     parent.account,
