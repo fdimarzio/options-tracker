@@ -9,6 +9,7 @@ import { computeClosePnl } from "./_lib/pnl.js";
 import { authorize } from "./_lib/auth.js";
 import { classifySchwabCash } from "./_lib/schwabCash.js";
 import { LEDGER_LOOKBACK_DAYS, isTradeRow, selectUnrecordedLedgerRows } from "./_lib/ledger.js";
+import { isPostedEtradeFill, selectRepostedFills } from "./_lib/etradeReposts.js";
 
 const SUPABASE_URL  = process.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY  = process.env.SUPABASE_SERVICE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
@@ -794,6 +795,13 @@ async function commitTx(parsed, matchId, openContracts, stocksData, committedClo
     const closerKey = `${parsed.stock?.toUpperCase()}|${parsed.opt_type}|${parseFloat(parsed.strike)}|${normalizeExp(parsed.expires)}|${parsed.account}|${parsed.date_exec}`;
     const existingCloser = committedClosers[closerKey];
     if (existingCloser) {
+      // The earlier fill closed only part of the position: this one closes the lot it
+      // was matched to, like any close, and shares the closing row. The lot is closed
+      // before the note below marks this record as applied.
+      const closesLot = Boolean(matchId) && openContracts.some(c => c.id === matchId);
+      if (closesLot) {
+        await commitTx(parsed, matchId, openContracts, stocksData, {}, { ...opts, closerId: existingCloser.id });
+      }
       // Merge this fill into the already-committed closer row
       const newQty     = (+existingCloser.qty || 0) + (+parsed.qty || 0);
       const newPremium = Math.round(((+existingCloser.premium || 0) + (+parsed.premium || 0)) * 100) / 100;
@@ -820,8 +828,8 @@ async function commitTx(parsed, matchId, openContracts, stocksData, committedClo
       existingCloser.qty     = newQty;
       existingCloser.premium = newPremium;
       existingCloser.notes   = `${existingCloser.notes ? existingCloser.notes + "\n" : ""}Split fill merged: +${parsed.qty} @ $${parsed.premium} (tx: ${parsed.schwab_transaction_id})`;
-      // Also update parent cost_to_close on STO row
-      if (existingCloser.parent) {
+      // With no lot to close, the combined cost goes on the first fill's opener
+      if (!closesLot && existingCloser.parent) {
         await sbPatch("contracts", existingCloser.parent.id, {
           cost_to_close: Math.abs(newPremium),
           ...(profit    != null ? { profit }     : {}),
@@ -1013,7 +1021,8 @@ async function commitTx(parsed, matchId, openContracts, stocksData, committedClo
 
   // ETrade composite fingerprint dedup: same trade can appear with different transaction IDs
   // Fingerprint = stock + opt_type + strike + expires + account + date_exec + premium (±$0.10)
-  if (parsed.schwab_transaction_id?.startsWith('etrade_') && parsed.opt_type && parsed.expires) {
+  // (a later fill of a split close has no row of its own to compare)
+  if (!opts.closerId && parsed.schwab_transaction_id?.startsWith('etrade_') && parsed.opt_type && parsed.expires) {
     try {
       const premiumLow  = (Math.abs(parseFloat(parsed.premium) || 0) - 0.10).toFixed(2);
       const premiumHigh = (Math.abs(parseFloat(parsed.premium) || 0) + 0.10).toFixed(2);
@@ -1039,7 +1048,9 @@ async function commitTx(parsed, matchId, openContracts, stocksData, committedClo
 
   let inserted;
   try {
-    inserted = await sbPost("contracts", row, "resolution=ignore-duplicates,return=representation");
+    inserted = opts.closerId
+      ? { id: opts.closerId }
+      : await sbPost("contracts", row, "resolution=ignore-duplicates,return=representation");
   } catch(e) {
     if (e.message?.includes("23505")) {
       console.log(`[auto-import] skipping duplicate insert (unique constraint): ${parsed.stock} ${parsed.opt_type} $${parsed.strike} ${parsed.expires} ${parsed.account}`);
@@ -1575,6 +1586,7 @@ export default async function handler(req, res) {
     // that contract's notes. Without reading those back, a retried window would
     // apply the same expiry or split fill a second time.
     let optionStateKnown = true;
+    let resent = new Set(); // ETrade posted copies of fills already booked
     if (schwabTxs.length || etradeTxs.length) {
       try {
         if (!Array.isArray(openContracts)) throw new Error(`open contracts: ${JSON.stringify(openContracts)}`);
@@ -1583,6 +1595,15 @@ export default async function handler(req, res) {
         if (!Array.isArray(noted)) throw new Error(`applied records: ${JSON.stringify(noted)}`);
         for (const r of noted) {
           for (const m of String(r.notes || "").matchAll(/\btx: ([\w-]+)/g)) existingIds.add(m[1]);
+        }
+        const posted = etradeTxs.filter(isPostedEtradeFill);
+        if (posted.length) {
+          const first = posted.map(t => t.date_exec).sort()[0];
+          const booked = await sbGet(
+            `contracts?select=stock,type,opt_type,strike,expires,account,qty,premium,date_exec&opt_type=in.(STO,BTO,STC,BTC)&date_exec=gte.${first}`
+          );
+          if (!Array.isArray(booked)) throw new Error(`booked fills: ${JSON.stringify(booked)}`);
+          resent = selectRepostedFills(etradeTxs, booked, existingIds);
         }
       } catch(e) {
         optionStateKnown = false; // apply nothing this run; the window stays put
@@ -1598,7 +1619,8 @@ export default async function handler(req, res) {
       if (!passDate) console.log(`[auto-import] filtered by date: ${t.schwab_transaction_id} ${t.date_exec} < ${CUTOVER_DATE}`);
       if (!passExisting) console.log(`[auto-import] filtered as existing id: ${t.schwab_transaction_id}`);
       if (!passFingerprint) console.log(`[auto-import] filtered as existing fingerprint: ${fingerprint}`);
-      return passDate && passExisting && passFingerprint;
+      if (passExisting && resent.has(t)) console.log(`[auto-import] ETrade posted copy of a booked fill: ${t.schwab_transaction_id} ${fingerprint}`);
+      return passDate && passExisting && passFingerprint && !resent.has(t);
     });
     // ── Stock and cash ledger ─────────────────────────────────────────────────
     // Independent of option activity. This used to sit below a "no new option

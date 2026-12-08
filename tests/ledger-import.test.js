@@ -85,6 +85,7 @@ async function fakeFetch(url, opts = {}) {
       // copies, as a real database would return them
       const rows = list => reply(list.map(c => ({ ...c })));
       if (q.includes("opt_type=eq.STO&status=eq.Open")) return S.down.has("openOptions") ? failed() : rows(open.filter(c => c.opt_type === "STO"));
+      if (q.includes("opt_type=in.(STO,BTO,STC,BTC)")) return S.down.has("bookedLookup") ? failed() : rows(S.contracts);
       if (q.includes("opt_type=in.(STO,BTO)")) return S.down.has("assignmentMatch") ? failed() : rows(open);
       if (q.includes("notes=like")) return S.down.has("optionState") ? failed() : rows(S.contracts.filter(c => c.notes?.includes("tx:")));
       if (q.includes("schwab_transaction_id=not.is.null")) return rows(S.contracts.filter(c => c.schwab_transaction_id));
@@ -731,5 +732,110 @@ describe("auto-import — records with no symbol", () => {
     expect(S.ledger).toHaveLength(0);
     expect(S.anomalies[0]).toMatchObject({ anomaly_type: "equity_trade_unparsed", premium: -500 });
     expect(S.anomalies[0].notes).toContain("5 shares");
+  });
+});
+
+describe("auto-import — split fills and ETrade's posted copies", () => {
+  // ETrade sends a fill with postDate 0, then again once posted, under a new id
+  const fill = (id, transactionType, quantity, amount, postDate = 0) => ({
+    transactionId: id, transactionType, amount, accountId: "227156917", postDate,
+    transactionDate: Date.parse("2026-07-15T14:50:00Z"),
+    brokerage: { quantity, product: { securityType: "OPTN", symbol: "TUV", callPut: "CALL", strikePrice: 50, expiryYear: 26, expiryMonth: 8, expiryDay: 21 } },
+  });
+  const POSTED = Date.parse("2026-07-16T07:00:00Z");
+  const close = (id, qty, amount, postDate) => fill(id, "Bought To Cover", qty, -amount, postDate);
+  const lot = extra => ({ id: 1, stock: "TUV", type: "Call", opt_type: "STO", status: "Open", strike: 50, qty: 3, premium: 300,
+    expires: "2026-08-21", account: "ETrade 6917", date_exec: "2026-07-10", schwab_transaction_id: "etrade_open", ...extra });
+  const lots = () => S.contracts.filter(c => c.opt_type === "STO").map(c => [c.qty, c.status, c.cost_to_close ?? null]);
+  const closers = () => S.contracts.filter(c => c.opt_type === "BTC").map(c => [c.qty, c.premium]);
+
+  it("closes the remaining lot with the second fill and keeps one closing row", async () => {
+    S.contracts = [lot()];
+    S.etrade = [close(11, 1, 7), close(12, 2, 14)];
+    await run();
+    expect(lots()).toEqual([[1, "Closed", 7], [2, "Closed", 14]]);
+    expect(closers()).toEqual([[3, -21]]);
+    await run();
+    expect(closers()).toEqual([[3, -21]]);
+  });
+
+  it("closes both lots when the two fills close two separate positions", async () => {
+    S.contracts = [lot({ qty: 1, premium: 100 }), lot({ id: 2, qty: 2, premium: 200, schwab_transaction_id: "etrade_open2" })];
+    S.etrade = [close(11, 1, 7), close(12, 2, 14)];
+    await run();
+    expect(lots()).toEqual([[1, "Closed", 7], [2, "Closed", 14]]);
+  });
+
+  it("handles three fills of one order", async () => {
+    S.contracts = [lot()];
+    S.etrade = [close(11, 1, 7), close(12, 1, 8), close(13, 1, 9)];
+    await run();
+    expect(lots()).toEqual([[1, "Closed", 7], [1, "Closed", 8], [1, "Closed", 9]]);
+    expect(closers()).toEqual([[3, -24]]);
+  });
+
+  const orders = { "first fill first": [0, 1], "second fill first": [1, 0] };
+  for (const [name, order] of Object.entries(orders)) {
+    for (const provisionalStillSent of [true, false]) {
+      it(`ignores the posted copies (${name}, provisional ${provisionalStillSent ? "still sent" : "replaced"})`, async () => {
+        S.contracts = [lot({ qty: 5, premium: 500 })]; // two contracts must stay open
+        const provisional = [close(11, 1, 7), close(12, 2, 14)];
+        S.etrade = [...provisional];
+        await run();
+        const after = JSON.stringify(S.contracts);
+        const posted = order.map(i => close(51 + i, [1, 2][i], [7, 14][i], POSTED));
+        S.etrade = [...(provisionalStillSent ? provisional : []), ...posted];
+        await run();
+        expect(JSON.stringify(S.contracts)).toBe(after);
+        expect(S.anomalies).toHaveLength(0);
+      });
+    }
+  }
+
+  it("does not open the position again when the opening fill's posted copy arrives after a partial close", async () => {
+    S.etrade = [fill(10, "Sold Short", -3, 300)];
+    await run();
+    S.etrade.push(close(11, 1, 7));
+    await run();
+    expect(lots()).toEqual([[1, "Closed", 7], [2, "Open", null]]);
+    S.etrade.push(fill(50, "Sold Short", -3, 300, POSTED));
+    await run();
+    expect(lots()).toEqual([[1, "Closed", 7], [2, "Open", null]]);
+  });
+
+  it("imports a posted fill that was never seen before", async () => {
+    S.contracts = [lot()];
+    S.etrade = [close(51, 3, 21, POSTED)];
+    await run();
+    expect(lots()).toEqual([[3, "Closed", 21]]);
+  });
+
+  it("imports the extra fill when posted records outnumber what is booked", async () => {
+    S.contracts = [lot()];
+    S.etrade = [close(11, 1, 7)];
+    await run();
+    S.etrade = [close(51, 1, 7, POSTED), close(52, 1, 8, POSTED)]; // one copy, one never seen
+    await run();
+    expect(lots()).toEqual([[1, "Closed", 7], [1, "Closed", 8], [1, "Open", null]]);
+  });
+
+  // Existing behaviour, unchanged here: a record identical to a booked row is dropped
+  it("still drops a later fill identical in quantity and amount to a booked one", async () => {
+    S.contracts = [lot()];
+    S.etrade = [close(11, 1, 7)];
+    await run();
+    S.etrade.push(close(12, 1, 7));
+    await run();
+    expect(lots()).toEqual([[1, "Closed", 7], [2, "Open", null]]);
+  });
+
+  it("applies nothing and holds the window when booked fills cannot be read", async () => {
+    S.contracts = [lot()];
+    S.etrade = [close(51, 1, 7, POSTED)];
+    S.down.add("bookedLookup");
+    const out = await run();
+    expect(out.failures).toContain("option state lookup");
+    expect(lots()).toEqual([[3, "Open", null]]);
+    expectNoWindowMoved();
   });
 });
