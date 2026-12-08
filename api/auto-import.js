@@ -4,7 +4,7 @@
 // Also serves anomaly CRUD via ?action=anomalies|dismiss|resolve
 
 import crypto from "crypto";
-import { computeReconcileWindowStart } from "./_lib/reconcileWindow.js";
+import { computeReconcileWindowStart, brokerLastRunAt, brokerWindowAgent, IMPORT_BROKERS } from "./_lib/reconcileWindow.js";
 import { computeClosePnl } from "./_lib/pnl.js";
 import { authorize } from "./_lib/auth.js";
 import { classifySchwabCash } from "./_lib/schwabCash.js";
@@ -169,6 +169,7 @@ async function etradeGet(path, queryParams = {}) {
   const authHeader = buildOAuthHeader("GET", urlBase, t.accessToken, t.accessTokenSecret, queryParams);
   const res        = await fetch(urlBase + qs, { headers: { Authorization: authHeader, Accept: "application/json" } });
   const text       = await res.text();
+  if (res.ok && !text.trim()) return {}; // 204 — no transactions; not a failure
   if (text.trim().startsWith("<")) throw new Error(`ETrade XML (${res.status}) — token expired`);
   const data = JSON.parse(text);
   if (!res.ok) throw new Error(`ETrade ${res.status}: ${data?.Error?.message || text.slice(0, 200)}`);
@@ -438,12 +439,12 @@ async function handleAssignment(parsed) {
 
   // Find matching open contract — same stock/strike/expiry, STO or BTO, no parent
   const candidates = await sbGet(
-    `contracts?stock=eq.${encodeURIComponent(stock)}&strike=eq.${strike}&expires=eq.${expires}&opt_type=in.(STO,BTO)&status=eq.Open&parent_id=is.null&select=id,stock,strike,expires,premium,qty,opt_type,type,account,date_exec`
+    `contracts?stock=eq.${encodeURIComponent(stock)}&strike=eq.${strike}&expires=eq.${expires}&opt_type=in.(STO,BTO)&status=eq.Open&parent_id=is.null&select=id,stock,strike,expires,premium,qty,opt_type,type,account,date_exec,notes`
   );
 
-  const parent = Array.isArray(candidates)
-    ? (candidates.find(c => c.account === account) || candidates[0])
-    : null;
+  // A failed lookup is not "no matching contract" — let the caller retry.
+  if (!Array.isArray(candidates)) throw new Error(`assignment lookup failed: ${JSON.stringify(candidates)}`);
+  const parent = candidates.find(c => c.account === account) || candidates[0] || null;
 
   if (parent) {
     const isSTO = parent.opt_type === "STO";
@@ -465,7 +466,7 @@ async function handleAssignment(parsed) {
                             // column's Yes/true/No/null mix; see sql/normalize_exercised.sql
       close_method:  "assigned",
       days_held:     daysHeld,
-      notes:         `Auto-resolved: option assigned/exercised on ${date_exec}`,
+      notes:         closeNote(parent.notes, `Auto-resolved: option assigned/exercised on ${date_exec} (tx: ${parsed.schwab_transaction_id})`),
     });
 
     // Log resolved anomaly for audit trail (not shown as pending in UI)
@@ -620,6 +621,12 @@ function isCallPastExpiryITM(call, currentPrice, today) {
   return isOptionPastExpiryITM(call, currentPrice, today);
 }
 
+// A close note replaces the contract's notes. "tx:" markers there are the only
+// record that a merged fill was applied, so notes holding one are kept.
+function closeNote(oldNotes, note) {
+  return /\btx: /.test(oldNotes || "") ? `${oldNotes}\n${note}` : note;
+}
+
 // The contracts PATCH body for closing an assigned short option (put or call).
 // cost_to_close=0 and profit=premium (kept in full) since assignment doesn't cost
 // anything to close — the shares trade is a separate stock_transactions event, not
@@ -640,7 +647,7 @@ function buildAssignedOptionClosePatch(option, closeDate) {
     exercised:     "Yes",
     close_method:  "assigned",
     days_held:     daysHeld,
-    notes:         `Auto-resolved: ${(option.type || "option").toLowerCase()} assigned on ${closeDate}`,
+    notes:         closeNote(option.notes, `Auto-resolved: ${(option.type || "option").toLowerCase()} assigned on ${closeDate}`),
   };
 }
 
@@ -654,6 +661,20 @@ function makeAssignmentEquityFP(r) {
   return `${r.symbol || ""}|${r.transaction_type}|${dateStr}|${+r.quantity || 0}|${+r.price || 0}|${r.account || ""}`;
 }
 
+// Records the shares for a just-closed option. If that write fails the contract is
+// put back to Open, so a later run can match it again.
+async function postAssignmentShares(option, row) {
+  try {
+    await sbPost("stock_transactions", row, "resolution=ignore-duplicates");
+  } catch(e) {
+    await sbPatch("contracts", option.id, {
+      status: "Open", cost_to_close: null, close_date: null, profit: null, profit_pct: null,
+      exercised: "No", close_method: null, days_held: null, notes: option.notes ?? null,
+    });
+    throw e;
+  }
+}
+
 // Closes the option and links the real broker equity trade as its stock_transactions
 // row (contract_id = the option's id) — the actual parsed transaction is reused as-is
 // so its account/symbol/quantity/price/net_amount/trade_date/settlement_date/broker id
@@ -663,11 +684,11 @@ async function closeAndLinkOptionAssignment(equityTx, option, verb) {
   const patch = buildAssignedOptionClosePatch(option, closeDate);
   await sbPatch("contracts", option.id, patch);
 
-  await sbPost("stock_transactions", {
+  await postAssignmentShares(option, {
     ...equityTx,
     contract_id: option.id,
     description: `Assignment: ${option.stock} $${option.strike} ${option.type} — ${verb} ${equityTx.quantity} shares at $${equityTx.price} (contract #${option.id})`,
-  }, "resolution=ignore-duplicates");
+  });
 
   await sendPushover(
     `🎯 ${option.stock} $${option.strike} ${option.type} Assigned`,
@@ -1084,7 +1105,7 @@ async function commitTx(parsed, matchId, openContracts, stocksData, committedClo
           profit_pct:    profitPct,
           days_held:     daysHeld,
           closed_by_id:  insertedId,
-          notes:         `Partial close: ${closeQty} of ${parentQty} on ${parsed.date_exec}`,
+          notes:         closeNote(parent.notes, `Partial close: ${closeQty} of ${parentQty} on ${parsed.date_exec}`),
         });
 
         // ── Stamp exit context snapshot on closed row ─────────────────────
@@ -1293,11 +1314,40 @@ export default async function handler(req, res) {
     // than actually reaching that far back. ETrade's own history API has a similar
     // practical lookback limit. For older gaps, statement-based backfill is a separate,
     // unimplemented follow-up.
-    const heartbeatRows = await sbGet(`ecosystem_heartbeat?select=last_run_at&agent_name=eq.auto-import`);
+    const heartbeatRows = await sbGet(`ecosystem_heartbeat?select=agent_name,last_run_at,status&agent_name=in.(auto-import,${IMPORT_BROKERS.map(brokerWindowAgent).join(",")})`);
+    if (!Array.isArray(heartbeatRows)) throw new Error(`window lookup failed: ${JSON.stringify(heartbeatRows)}`);
     const sinceDateParam = req.query.sinceDate ? new Date(`${req.query.sinceDate}T00:00:00.000Z`) : null;
-    const reconcileSince = (sinceDateParam && !isNaN(sinceDateParam.getTime()))
-      ? sinceDateParam
-      : computeReconcileWindowStart(heartbeatRows?.[0]?.last_run_at, new Date(), 10);
+    const reconcileSince = Object.fromEntries(IMPORT_BROKERS.map(broker => [broker,
+      (sinceDateParam && !isNaN(sinceDateParam.getTime()))
+        ? sinceDateParam
+        : computeReconcileWindowStart(brokerLastRunAt(heartbeatRows, broker), new Date(), 10)]));
+
+    // What went wrong this run. Windows advance only past work that succeeded.
+    const failures   = [];        // a processing step failed: no window advances
+    const brokerDown = new Set(); // option fetch failed: that broker's window stays
+    const ledgerDown = new Set(); // ledger fetch failed: its share trades are unknown
+    let assignmentUnknown = false; // leave assignments alone and keep stock trades for later
+    const fail = (step, e) => {
+      failures.push(step);
+      console.warn(`[auto-import] ${step} failed:`, e?.message ?? e);
+    };
+    const problems = () => ({
+      ...(failures.length   ? { failures } : {}),
+      ...(brokerDown.size   ? { brokerDown: [...brokerDown] } : {}),
+      ...(ledgerDown.size   ? { ledgerDown: [...ledgerDown] } : {}),
+    });
+    const writeHeartbeat = row => fetch(`${SUPABASE_URL}/rest/v1/ecosystem_heartbeat?on_conflict=agent_name`, {
+      method: "POST",
+      headers: { ...sbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify(row),
+    }).catch(e => console.warn("[heartbeat] write failed:", e.message));
+    // No last_run_at: this records the failure without moving any window.
+    const reportFailures = () => writeHeartbeat({ agent_name: "auto-import", status: "error", notes: `failed: ${failures.join(", ")}`, updated_at: new Date().toISOString() });
+    // A clean run with no option record clears an earlier error, window untouched.
+    const clearError = async () => {
+      if (!heartbeatRows.some(r => r.agent_name === "auto-import" && r.status === "error")) return;
+      await writeHeartbeat({ agent_name: "auto-import", status: "ok", notes: "recovered", updated_at: new Date().toISOString() });
+    };
 
     // Load stocks_data for price at execution
     const sdRows     = await sbGet(`col_prefs?select=cols&id=eq.stocks_data`);
@@ -1310,7 +1360,8 @@ export default async function handler(req, res) {
       // Also load STC/BTC closer rows (which may have no schwab_transaction_id) for composite fingerprinting
       sbGet(`contracts?select=stock,opt_type,strike,expires,account,premium,qty,date_exec&opt_type=in.(STC,BTC)&date_exec=gte.${CUTOVER_DATE}`),
     ]);
-    const closerContracts = Array.isArray(closerContractsRaw) ? closerContractsRaw : [];
+    if (!Array.isArray(closerContractsRaw)) throw new Error(`closer lookup failed: ${JSON.stringify(closerContractsRaw)}`);
+    const closerContracts = closerContractsRaw;
     const existingIds = new Set([
       ...existingContracts.map(r => String(r.schwab_transaction_id)),
       ...existingPending.map(r => String(r.schwab_transaction_id)),
@@ -1346,8 +1397,8 @@ export default async function handler(req, res) {
     // Load open contracts for matching
     const openContracts = await sbGet(`contracts?select=id,stock,type,opt_type,strike,expires,qty,account,premium,date_exec,trade_rule,notes,status,schwab_transaction_id&status=eq.Open`);
 
-    // The stock/cash ledger has its own fetch window. reconcileSince only advances
-    // on runs that had new OPTION records, so cash must not depend on it.
+    // The stock/cash ledger has its own fetch window. The option windows only
+    // advance on runs that had new OPTION records, so cash must not depend on them.
     const ledgerSince = broker => (sinceDateParam && !isNaN(sinceDateParam.getTime()))
       ? sinceDateParam
       : new Date(Date.now() - LEDGER_LOOKBACK_DAYS[broker] * 86400000);
@@ -1359,19 +1410,22 @@ export default async function handler(req, res) {
     try {
       const token    = await getValidToken();
       const accts    = await fetch(`${SCHWAB_BASE}/trader/v1/accounts/accountNumbers`, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }).then(r => r.json());
+      if (!Array.isArray(accts) || !accts.length) throw new Error("account list unavailable");
       // Was hardcoded to "today only" — permanently missed anything that posted on a
       // day this job didn't run (see reconcileSince above). endUTC keeps the original
       // "through tomorrow's boundary" cushion.
-      const startUTC = reconcileSince.toISOString();
+      const startUTC = reconcileSince.schwab.toISOString();
       const endUTC   = new Date(new Date(today + "T05:00:00.000Z").getTime() + 86400000).toISOString();
-      for (const acct of (Array.isArray(accts) ? accts : [])) {
+      for (const acct of accts) {
         if (!acct.hashValue) continue;
         const txUrl = `${SCHWAB_BASE}/trader/v1/accounts/${acct.hashValue}/transactions`;
         const txHeaders = { Authorization: `Bearer ${token}`, Accept: "application/json" };
 
         // Options
         try {
-          const txData = await fetch(`${txUrl}?startDate=${startUTC}&endDate=${endUTC}`, { headers: txHeaders }).then(r => r.json());
+          const r = await fetch(`${txUrl}?startDate=${startUTC}&endDate=${endUTC}`, { headers: txHeaders });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const txData = await r.json();
           const txList = Array.isArray(txData) ? txData : (txData?.transactions ?? []);
           txList.forEach(tx => {
             const p = parseSchwabTx(tx, stocksData, acct.accountNumber);
@@ -1380,7 +1434,7 @@ export default async function handler(req, res) {
               console.log("[auto-import] Schwab EXPIRY raw:", JSON.stringify({ type: tx.type, desc: tx.description, netAmount: tx.netAmount, items: tx.transferItems?.map(i => ({ effect: i.positionEffect, assetType: i.instrument?.assetType, symbol: i.instrument?.underlyingSymbol })) }));
             }
           });
-        } catch(e) { console.warn("[auto-import] Schwab option fetch failed:", e.message); }
+        } catch(e) { brokerDown.add("schwab"); console.warn("[auto-import] Schwab option fetch failed:", e.message); }
 
         // Stock and cash ledger — everything that is not an option
         try {
@@ -1393,9 +1447,12 @@ export default async function handler(req, res) {
             if (eq?._anomaly) schwabEquityAnomalies.push(eq);
             else if (eq) schwabEquityTxs.push(eq);
           });
-        } catch(e) { console.warn("[auto-import] Schwab ledger fetch failed:", e.message); }
+        } catch(e) { ledgerDown.add("schwab"); console.warn("[auto-import] Schwab ledger fetch failed:", e.message); }
       }
-    } catch(e) { console.warn("[auto-import] Schwab fetch failed:", e.message); }
+    } catch(e) {
+      brokerDown.add("schwab"); ledgerDown.add("schwab");
+      console.warn("[auto-import] Schwab fetch failed:", e.message);
+    }
 
     // ── Fetch ETrade ──────────────────────────────────────────────────────────
     // Options + equity. ETrade equity now flows into stock_transactions as ordinary
@@ -1411,9 +1468,13 @@ export default async function handler(req, res) {
     try {
       const acctData = await etradeGet("/v1/accounts/list");
       const eAccts   = acctData?.AccountListResponse?.Accounts?.Account || [];
+      if (!eAccts.length) throw new Error("account list unavailable");
       for (const acct of eAccts) {
         // Was hardcoded to "yesterday through today" — a Monday run's "yesterday" is
         // Sunday, still missing a Friday-posted settlement. Use reconcileSince instead.
+        // Only the funded accounts count as a failure — a stray account that always
+        // errors must not hold the window forever (see api/etrade.js balances).
+        const tracked = !!ETRADE_ACCOUNTS[String(acct.accountId)];
         const fmtD = d => `${String(d.getMonth()+1).padStart(2,"0")}${String(d.getDate()).padStart(2,"0")}${d.getFullYear()}`;
         const listSince = async since => {
           const data = await etradeGet(`/v1/accounts/${acct.accountIdKey}/transactions`, {
@@ -1426,11 +1487,11 @@ export default async function handler(req, res) {
 
         // Options
         try {
-          (await listSince(reconcileSince)).forEach(tx => {
+          (await listSince(reconcileSince.etrade)).forEach(tx => {
             const p = parseEtradeTx(tx, stocksData);
             if (p) etradeTxs.push(p);
           });
-        } catch(e) { warn("options", e); }
+        } catch(e) { if (tracked) brokerDown.add("etrade"); warn("options", e); }
 
         // Stock and cash ledger
         try {
@@ -1438,9 +1499,12 @@ export default async function handler(req, res) {
             const eq = parseEtradeEquityTx(tx);
             if (eq) etradeEquityTxs.push(eq);
           });
-        } catch(e) { warn("ledger", e); }
+        } catch(e) { if (tracked) ledgerDown.add("etrade"); warn("ledger", e); }
       }
-    } catch(e) { console.warn("[auto-import] ETrade fetch failed:", e.message); }
+    } catch(e) {
+      brokerDown.add("etrade"); ledgerDown.add("etrade");
+      console.warn("[auto-import] ETrade fetch failed:", e.message);
+    }
 
     // ── Backfill price_at_execution for new tickers not yet in stocksData ────
     // Collect all distinct symbols missing a price, fetch live quotes in one batch
@@ -1471,7 +1535,26 @@ export default async function handler(req, res) {
     console.log(`[auto-import] schwabTxs: ${schwabTxs.length}, etradeTxs: ${etradeTxs.length}, existingIds: ${existingIds.size}`);
     if (etradeTxs.length) console.log(`[auto-import] ETrade txs:`, JSON.stringify(etradeTxs.map(t => ({ id: t.schwab_transaction_id, stock: t.stock, opt_type: t.opt_type, date_exec: t.date_exec, premium: t.premium }))));
     if (schwabTxs.length) console.log(`[auto-import] Schwab txs:`, JSON.stringify(schwabTxs.map(t => ({ id: t.schwab_transaction_id, stock: t.stock, opt_type: t.opt_type, date_exec: t.date_exec, premium: t.premium }))));
-    const allTxs   = [...schwabTxs, ...etradeTxs].filter(t => {
+    // A record that closed or merged into an existing contract leaves its id only in
+    // that contract's notes. Without reading those back, a retried window would
+    // apply the same expiry or split fill a second time.
+    let optionStateKnown = true;
+    if (schwabTxs.length || etradeTxs.length) {
+      try {
+        if (!Array.isArray(openContracts)) throw new Error(`open contracts: ${JSON.stringify(openContracts)}`);
+        const from = new Date(Math.min(...IMPORT_BROKERS.map(b => +reconcileSince[b])) - 3 * 86400000).toISOString().slice(0, 10);
+        const noted = await sbGet(`contracts?select=notes&notes=like.*tx:*&or=(date_exec.gte.${from},close_date.gte.${from})`);
+        if (!Array.isArray(noted)) throw new Error(`applied records: ${JSON.stringify(noted)}`);
+        for (const r of noted) {
+          for (const m of String(r.notes || "").matchAll(/\btx: ([\w-]+)/g)) existingIds.add(m[1]);
+        }
+      } catch(e) {
+        optionStateKnown = false; // apply nothing this run; the window stays put
+        assignmentUnknown = true;
+        fail("option state lookup", e);
+      }
+    }
+    const allTxs   = (optionStateKnown ? [...schwabTxs, ...etradeTxs] : []).filter(t => {
       const passDate     = t.date_exec >= CUTOVER_DATE;
       const passExisting = !existingIds.has(String(t.schwab_transaction_id));
       const fingerprint  = makeFingerprint(t);
@@ -1500,7 +1583,10 @@ export default async function handler(req, res) {
         // and let the next run retry.
         if (!Array.isArray(recorded)) throw new Error(JSON.stringify(recorded));
         unrecorded = new Set(selectUnrecordedLedgerRows(fetchedLedger, recorded));
-      } catch(e) { console.warn("[auto-import] ledger lookup failed:", e.message); }
+      } catch(e) {
+        assignmentUnknown = true; // share trades are unknown, so nothing may be inferred
+        fail("ledger lookup", e);
+      }
     }
     for (const list of [schwabEquityTxs, etradeEquityTxs]) {
       list.splice(0, list.length, ...list.filter(r => unrecorded.has(r)));
@@ -1515,7 +1601,7 @@ export default async function handler(req, res) {
           equityImportedRows.push(eq);
           console.log(`[auto-import] equity imported: ${eq.transaction_type} ${eq.symbol || "(no symbol)"} $${eq.net_amount} (${eq.account})`);
         } catch(e) {
-          console.warn(`[auto-import] equity insert failed for ${eq.schwab_transaction_id}:`, e.message);
+          fail(`ledger save ${eq.schwab_transaction_id}`, e);
         }
       }
     };
@@ -1544,9 +1630,13 @@ export default async function handler(req, res) {
     const hasNewTrades  = schwabEquityTxs.length + etradeEquityTxs.length > 0;
     if (!hasNewOptions && !hasNewTrades && !schwabEquityAnomalies.length) {
       await notifyLedger();
+      // No last_run_at: this reports the failure without moving any window.
+      if (failures.length) await reportFailures();
+      else await clearError();
       return res.status(200).json({
         ok: true, committed: 0, anomalies: 0, equityImported: equityImportedRows.length,
-        ...(equityImportedRows.length ? {} : { reason: "no new transactions" }),
+        ...(equityImportedRows.length || Object.keys(problems()).length ? {} : { reason: "no new transactions" }),
+        ...problems(),
       });
     }
 
@@ -1581,7 +1671,7 @@ export default async function handler(req, res) {
               profit,
               profit_pct:    isSell ? 1.0 : -1.0,
               days_held:     daysHeld,
-              notes:         `Auto-closed: expired worthless on ${tx.date_exec}`,
+              notes:         closeNote(parent.notes, `Auto-closed: expired worthless on ${tx.date_exec} (tx: ${tx.schwab_transaction_id})`),
             });
             committed.push({ ...tx, _expiredParentId: matchId });
             // Remove from openContracts so subsequent matches don't see it
@@ -1599,7 +1689,14 @@ export default async function handler(req, res) {
 
       // ASSIGNED — auto-resolve if matching open contract found; else fall to pending anomaly
       if (tx.opt_type === "ASSIGNED") {
-        const result = await handleAssignment(tx);
+        let result;
+        try {
+          result = await handleAssignment(tx);
+        } catch(e) {
+          assignmentUnknown = true;
+          fail("assignment", e);
+          continue; // not an anomaly: the window stays, so this record comes back
+        }
         if (result.resolved) {
           committed.push({ ...tx, _assignedParentId: result.parentId, profit: result.profit });
         } else {
@@ -1624,7 +1721,7 @@ export default async function handler(req, res) {
             const wasCommitted = await commitTx(tx, null, openContracts, stocksData, committedClosers, { skipParentClose: true });
             if (wasCommitted) committed.push(tx);
             console.log(`[auto-import] created BTC audit row for ${tx.stock} $${tx.strike} ${tx.expires} (parent already closed by fill detection)`);
-          } catch(e) { console.warn(`[auto-import] BTC audit row failed:`, e.message); }
+          } catch(e) { fail("commit", e); }
           continue;
         }
         // Unmatched closer — log as anomaly
@@ -1651,6 +1748,7 @@ export default async function handler(req, res) {
           }
         }
       } catch(e) {
+        fail("commit", e);
         console.error("[auto-import] commitTx failed:", e.message);
         anomalies.push({ ...tx, anomaly_type: "commit_error", notes: e.message, raw: tx.raw });
       }
@@ -1680,8 +1778,13 @@ export default async function handler(req, res) {
       const anomalyFingerprint = a => `${a.stock}|${a.opt_type}|${a.strike}|${a.expires}|${a.account}|${Math.round(Math.abs(+a.premium)*100)}|${a.qty}|${a.date_exec}|${a.anomaly_type}`;
 
       // Load existing anomalies (including dismissed/resolved) to build fingerprint set
-      const existingAnomalies = await sbGet(`import_anomalies?select=stock,opt_type,strike,expires,account,premium,qty,date_exec,anomaly_type,schwab_transaction_id,notes,dismissed,resolved`);
-      const existingIds = new Set(existingAnomalies.map(r => r.schwab_transaction_id));
+      const anomalyLookup = await sbGet(`import_anomalies?select=stock,opt_type,strike,expires,account,premium,qty,date_exec,anomaly_type,schwab_transaction_id,notes,dismissed,resolved`);
+      if (!Array.isArray(anomalyLookup)) {
+        fail("anomaly lookup", JSON.stringify(anomalyLookup));
+        anomalyRows.length = 0; // cannot de-duplicate; the records come back next run
+      }
+      const existingAnomalies = Array.isArray(anomalyLookup) ? anomalyLookup : [];
+      const existingIds =new Set(existingAnomalies.map(r => r.schwab_transaction_id));
       const existingFingerprints = new Set(existingAnomalies.map(anomalyFingerprint));
 
       // partial_fill_needs_review: Schwab can reissue a new transaction ID (and a slightly
@@ -1714,7 +1817,10 @@ export default async function handler(req, res) {
           await sbPost("import_anomalies", row, "resolution=ignore-duplicates");
         } catch(e) {
           if (!e.message?.includes("23505")) {
-            console.warn("[auto-import] anomaly save error:", e.message);
+            fail("anomaly save", e);
+            // Not saved, so it will be seen again — don't alert on every retry.
+            const i = trulyNewAnomalies.indexOf(row);
+            if (i !== -1) trulyNewAnomalies.splice(i, 1);
           }
         }
       }
@@ -1781,9 +1887,11 @@ export default async function handler(req, res) {
     // a broker EQUITY SELL at the strike.
     try {
       const openShortOptionsForAssignment = await sbGet(
-        `contracts?opt_type=eq.STO&status=eq.Open&select=id,stock,strike,expires,qty,account,premium,date_exec,type,opt_type`
+        `contracts?opt_type=eq.STO&status=eq.Open&select=id,stock,strike,expires,qty,account,premium,date_exec,type,opt_type,notes`
       );
-      const allOpenShortOptions    = Array.isArray(openShortOptionsForAssignment) ? openShortOptionsForAssignment : [];
+      if (!Array.isArray(openShortOptionsForAssignment)) throw new Error(`open options: ${JSON.stringify(openShortOptionsForAssignment)}`);
+      // After an earlier assignment failure, leave every position as it is.
+      const allOpenShortOptions    = assignmentUnknown ? [] : openShortOptionsForAssignment;
       const openPutsForAssignment  = allOpenShortOptions.filter(o => o.type === "Put");
       const openCallsForAssignment = allOpenShortOptions.filter(o => o.type === "Call");
 
@@ -1810,9 +1918,9 @@ export default async function handler(req, res) {
         const existingAssignmentRows = await sbGet(
           `stock_transactions?contract_id=not.is.null&select=contract_id,schwab_transaction_id,symbol,transaction_type,trade_date,quantity,price,account`
         );
-        const existingRows = Array.isArray(existingAssignmentRows) ? existingAssignmentRows : [];
-        const claimedContractIds  = new Set(existingRows.map(r => r.contract_id));
-        const existingAssignmentFPs = new Set(existingRows.map(makeAssignmentEquityFP));
+        if (!Array.isArray(existingAssignmentRows)) throw new Error(`linked shares: ${JSON.stringify(existingAssignmentRows)}`);
+        const claimedContractIds  = new Set(existingAssignmentRows.map(r => r.contract_id));
+        const existingAssignmentFPs = new Set(existingAssignmentRows.map(makeAssignmentEquityFP));
 
         // Puts: assignment = broker EQUITY BUY at strike
         for (const eq of candidateEquityBuys) {
@@ -1828,7 +1936,7 @@ export default async function handler(req, res) {
             removeFromEquityLists(eq);
             const pIdx = openPutsForAssignment.indexOf(put);
             if (pIdx !== -1) openPutsForAssignment.splice(pIdx, 1);
-          } catch(e) { console.warn(`[auto-import] put assignment processing failed for ${eq.symbol}:`, e.message); }
+          } catch(e) { assignmentUnknown = true; fail(`put assignment ${eq.symbol}`, e); }
         }
 
         // Covered calls: assignment = broker EQUITY SELL at strike
@@ -1845,7 +1953,7 @@ export default async function handler(req, res) {
             removeFromEquityLists(eq);
             const cIdx = openCallsForAssignment.indexOf(call);
             if (cIdx !== -1) openCallsForAssignment.splice(cIdx, 1);
-          } catch(e) { console.warn(`[auto-import] call assignment processing failed for ${eq.symbol}:`, e.message); }
+          } catch(e) { assignmentUnknown = true; fail(`call assignment ${eq.symbol}`, e); }
         }
       }
 
@@ -1853,19 +1961,30 @@ export default async function handler(req, res) {
       // matched (e.g. the equity leg hasn't posted yet, or never surfaces via the
       // transactions API). Covers both puts and calls via isOptionPastExpiryITM.
       // It closes contracts on inference alone, so it still runs only alongside
-      // new option activity — not merely because a stock trade arrived.
+      // new option activity — not merely because a stock trade arrived. It also
+      // needs a clean run and that broker's records: otherwise the real record
+      // may simply not have been read.
       const todayForExpiry = new Date().toLocaleString("en-CA", { timeZone: "America/New_York" }).slice(0, 10);
-      for (const option of hasNewOptions ? [...openPutsForAssignment, ...openCallsForAssignment] : []) {
+      const unread = account => {
+        const broker = /^schwab/i.test(account || "") ? "schwab" : "etrade";
+        return brokerDown.has(broker) || ledgerDown.has(broker);
+      };
+      const inferable = hasNewOptions && !failures.length
+        ? [...openPutsForAssignment, ...openCallsForAssignment].filter(o => !unread(o.account))
+        : [];
+      for (const option of inferable) {
         const currentPrice = stocksData?.[option.stock?.toUpperCase()]?.currentPrice ?? null;
         if (!isOptionPastExpiryITM(option, currentPrice, todayForExpiry)) continue;
         try {
-          await sbPatch("contracts", option.id, buildAssignedOptionClosePatch(option, option.expires));
+          // Looked up before closing, so a failed lookup changes nothing.
           const alreadyLinked = await sbGet(`stock_transactions?contract_id=eq.${option.id}&limit=1`);
-          if (!Array.isArray(alreadyLinked) || !alreadyLinked.length) {
+          if (!Array.isArray(alreadyLinked)) throw new Error(`linked shares: ${JSON.stringify(alreadyLinked)}`);
+          await sbPatch("contracts", option.id, buildAssignedOptionClosePatch(option, option.expires));
+          if (!alreadyLinked.length) {
             const isPut      = option.type === "Put";
             const sharesQty  = (+option.qty || 0) * 100;
             const verb       = isPut ? "bought" : "sold";
-            await sbPost("stock_transactions", {
+            await postAssignmentShares(option, {
               contract_id:      option.id,
               account:          option.account,
               symbol:           option.stock,
@@ -1878,7 +1997,7 @@ export default async function handler(req, res) {
               settlement_date:  null,
               description:      `Assignment (inferred — past expiry, ITM, no broker transaction matched): ${verb} ${sharesQty} shares of ${option.stock} at $${option.strike}`,
               schwab_transaction_id: null,
-            }, "resolution=ignore-duplicates");
+            });
           }
           await sendPushover(
             `🎯 ${option.stock} $${option.strike} ${option.type} Assigned (inferred)`,
@@ -1886,28 +2005,38 @@ export default async function handler(req, res) {
             `${APP_URL}/?tab=contracts`, 0, "cashregister"
           );
           console.log(`[auto-import] ${option.type.toLowerCase()} assignment inferred (past-expiry ITM fallback): ${option.stock} $${option.strike} → contract #${option.id}`);
-        } catch(e) { console.warn(`[auto-import] past-expiry-ITM fallback failed for contract ${option.id}:`, e.message); }
+        } catch(e) { fail(`assignment inference ${option.id}`, e); }
       }
-    } catch(e) { console.warn("[auto-import] option assignment detection failed:", e.message); }
+    } catch(e) { assignmentUnknown = true; fail("assignment lookup", e); }
 
     // ── Import the remaining stock trades ─────────────────────────────────────
     // Whatever assignment matching did not claim. Both brokers — ETrade equity is
     // tagged via `account` rather than excluded (see fetch block above, P11).
+    // If assignment state is unknown they are not saved at all: a saved trade is
+    // never matched again, while an unsaved one comes back from the ledger window.
     const allEquityTxs   = [...schwabEquityTxs, ...etradeEquityTxs];
-    await saveLedgerRows(allEquityTxs);
+    await saveLedgerRows(assignmentUnknown ? [] : allEquityTxs);
     await notifyLedger();
     const equityImported = equityImportedRows.length;
 
     // ── Ecosystem heartbeat ──────────────────────────────────────────────────────
-    // last_run_at is also where the next OPTION fetch starts, so it moves only on
-    // runs with new option records, as before.
+    // last_run_at is where the next OPTION fetch starts. It moves only on runs with
+    // new option records (as before) and only when every step succeeded. A broker
+    // whose fetch failed keeps its old value. One request, so rows move together.
     const now = new Date().toISOString();
-    if (hasNewOptions) {
-      await fetch(`${SUPABASE_URL}/rest/v1/ecosystem_heartbeat?on_conflict=agent_name`, {
-        method: "POST",
-        headers: { ...sbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
-        body: JSON.stringify({ agent_name: "auto-import", last_run_at: now, status: "ok", notes: `${committed.length} committed, ${anomalies.length} anomalies, ${equityImported} equity`, updated_at: now }),
-      }).catch(e => console.warn("[heartbeat] write failed:", e.message));
+    if (failures.length) {
+      await reportFailures();
+    } else if (hasNewOptions) {
+      const notes = `${committed.length} committed, ${anomalies.length} anomalies, ${equityImported} equity`;
+      const row = (agent_name, last_run_at, status = "ok") => ({ agent_name, last_run_at, status, notes, updated_at: now });
+      await writeHeartbeat([
+        row("auto-import", now),
+        ...IMPORT_BROKERS.map(b => brokerDown.has(b)
+          ? row(brokerWindowAgent(b), brokerLastRunAt(heartbeatRows, b) ?? reconcileSince[b].toISOString(), "error")
+          : row(brokerWindowAgent(b), now)),
+      ]);
+    } else {
+      await clearError();
     }
 
     return res.status(200).json({
@@ -1915,6 +2044,7 @@ export default async function handler(req, res) {
       committed: committed.length,
       anomalies: anomalies.length,
       equityImported,
+      ...problems(),
       debug: { schwabTxs: schwabTxs.length, etradeTxs: etradeTxs.length, allTxs: allTxs.length, existingIds: existingIds.size, equityTxs: allEquityTxs.length },
       time: now,
     });
@@ -1924,7 +2054,7 @@ export default async function handler(req, res) {
     await fetch(`${SUPABASE_URL}/rest/v1/ecosystem_heartbeat?on_conflict=agent_name`, {
       method: "POST",
       headers: { ...sbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify({ agent_name: "auto-import", last_run_at: new Date().toISOString(), status: "error", notes: err.message, updated_at: new Date().toISOString() }),
+      body: JSON.stringify({ agent_name: "auto-import", status: "error", notes: err.message, updated_at: new Date().toISOString() }),
     }).catch(()=>{});
     await sendPushover("❌ Auto-Import Failed", err.message, `${APP_URL}/?tab=import`, 1).catch(()=>{});
     return res.status(500).json({ error: err.message });

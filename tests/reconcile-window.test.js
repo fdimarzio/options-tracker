@@ -74,17 +74,17 @@ describe("computeReconcileWindowStart", () => {
 
 describe("api/auto-import.js — reconciliation window wiring", () => {
   it("Schwab transaction fetch uses reconcileSince, not a hardcoded 'today only' window", () => {
-    expect(autoImportSrc).toContain("const startUTC = reconcileSince.toISOString();");
+    expect(autoImportSrc).toContain("const startUTC = reconcileSince.schwab.toISOString();");
   });
 
   it("ETrade transaction fetch uses reconcileSince, not a hardcoded 'yesterday' window", () => {
-    expect(autoImportSrc).toContain("(await listSince(reconcileSince)).forEach");
+    expect(autoImportSrc).toContain("(await listSince(reconcileSince.etrade)).forEach");
     expect(autoImportSrc).toContain("startDate: fmtD(since),");
     expect(autoImportSrc).not.toMatch(/fromD\.setDate\(fromD\.getDate\(\) - 1\)/);
   });
 
   it("reconcileSince is derived from the auto-import agent's own heartbeat", () => {
-    expect(autoImportSrc).toContain("ecosystem_heartbeat?select=last_run_at&agent_name=eq.auto-import");
+    expect(autoImportSrc).toContain("ecosystem_heartbeat?select=agent_name,last_run_at,status&agent_name=in.(auto-import,");
     expect(autoImportSrc).toContain("computeReconcileWindowStart(");
   });
 });
