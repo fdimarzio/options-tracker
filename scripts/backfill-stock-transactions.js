@@ -6,11 +6,11 @@
 // NOTE (2026-08-03): api/auto-import.js now accepts ?action=run&sinceDate=YYYY-MM-DD
 // for historical backfill and is the preferred path going forward — it reuses the
 // live pipeline's assignment-linking and dedup logic, whereas this script writes plain
-// equity rows with no contract_id and upserts on schwab_transaction_id with
-// merge-duplicates, which would silently overwrite (and strip contract_id from) a row
-// the live pipeline already assignment-linked if run again over the same window.
+// equity rows with no contract_id. It only adds rows whose schwab_transaction_id is
+// not recorded yet; existing rows are never overwritten.
 
 import crypto from "crypto";
+import { classifySchwabCash } from "../api/_lib/schwabCash.js";
 
 const SUPABASE_URL = process.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
@@ -60,7 +60,7 @@ async function sbUpsert(table, rows, conflictCol) {
     headers: {
       apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`,
       "Content-Type": "application/json",
-      Prefer: "resolution=merge-duplicates,return=minimal",
+      Prefer: "resolution=ignore-duplicates,return=minimal",
     },
     body: JSON.stringify(rows),
   });
@@ -161,24 +161,15 @@ function parseSchwabTx(tx, accountLabel) {
       };
     }
 
-    case "DIVIDEND_OR_INTEREST": {
-      // Determine subtype from description and net amount
-      let txType;
-      if (net < 0 || descU.includes("TAX") || descU.includes("WITHHOLD") || descU.includes("BACKUP")) {
-        txType = "TAX_WITHHOLDING";
-      } else if (descU.includes("INTEREST") || descU.includes("MONEY MARKET") || descU.includes("MARGIN INT")) {
-        txType = "INTEREST";
-      } else {
-        txType = "DIVIDEND";
-      }
-      // Extract underlying symbol from equity instrument if present
+    case "DIVIDEND_OR_INTEREST":
+    case "CASH_DISBURSEMENT": {
+      // Same rules as the live importer. Extract the underlying symbol if present.
       const eqItem = items.find(i => i.instrument?.assetType === "EQUITY");
-      const symbol = eqItem?.instrument?.symbol?.toUpperCase()
-        ?? (txType === "INTEREST" ? "INTEREST" : "CASH");
       return {
         ...base,
-        symbol, transaction_type: txType, asset_type: "CASH",
-        quantity: null, price: null,
+        symbol:           eqItem?.instrument?.symbol?.toUpperCase() ?? "CASH",
+        transaction_type: classifySchwabCash(tx),
+        asset_type:       "CASH", quantity: null, price: null,
       };
     }
 
@@ -220,7 +211,6 @@ function parseSchwabTx(tx, accountLabel) {
       };
 
     case "ACH_DISBURSEMENT":
-    case "CASH_DISBURSEMENT":
       return {
         ...base,
         symbol: "CASH", transaction_type: net >= 0 ? "DEPOSIT" : "WITHDRAWAL",
@@ -516,7 +506,7 @@ async function main() {
     if (dedupedS.length) {
       await sbUpsert("stock_transactions", dedupedS, "schwab_transaction_id");
       schwabCount = dedupedS.length;
-      console.log(`[ Schwab ] ✓ Upserted ${schwabCount} rows`);
+      console.log(`[ Schwab ] ✓ Sent ${schwabCount} rows (already-recorded ids are left untouched)`);
     } else {
       console.log("[ Schwab ] No transactions to import");
     }
@@ -537,7 +527,7 @@ async function main() {
   console.log(`\n=== Done ===`);
   console.log(`  Schwab:  ${schwabCount} records`);
   console.log(`  ETrade:  skipped (IRA — excluded)`);
-  console.log(`  Total:   ${schwabCount} records upserted into stock_transactions\n`);
+  console.log(`  Total:   ${schwabCount} records sent to stock_transactions\n`);
 }
 
 main().catch(e => { console.error("Fatal:", e.message); process.exit(1); });

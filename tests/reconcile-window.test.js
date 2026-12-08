@@ -78,7 +78,8 @@ describe("api/auto-import.js — reconciliation window wiring", () => {
   });
 
   it("ETrade transaction fetch uses reconcileSince, not a hardcoded 'yesterday' window", () => {
-    expect(autoImportSrc).toContain("startDate: fmtD(reconcileSince),");
+    expect(autoImportSrc).toContain("(await listSince(reconcileSince)).forEach");
+    expect(autoImportSrc).toContain("startDate: fmtD(since),");
     expect(autoImportSrc).not.toMatch(/fromD\.setDate\(fromD\.getDate\(\) - 1\)/);
   });
 

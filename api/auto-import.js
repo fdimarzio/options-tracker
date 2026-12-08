@@ -7,6 +7,8 @@ import crypto from "crypto";
 import { computeReconcileWindowStart } from "./_lib/reconcileWindow.js";
 import { computeClosePnl } from "./_lib/pnl.js";
 import { authorize } from "./_lib/auth.js";
+import { classifySchwabCash } from "./_lib/schwabCash.js";
+import { LEDGER_LOOKBACK_DAYS, isTradeRow, selectUnrecordedLedgerRows } from "./_lib/ledger.js";
 
 const SUPABASE_URL  = process.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY  = process.env.SUPABASE_SERVICE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
@@ -311,6 +313,7 @@ function parseSchwabEquityTx(tx, accountNumber) {
 
   let txType;
   let equityItem; // the recognised security leg (EQUITY/ETF/MUTUAL_FUND) on a TRADE
+  const cashType = classifySchwabCash(tx); // withdrawals, dividends, interest
   if (type === "TRADE") {
     // Equity buy or sell — must have a recognisable equity item
     equityItem = items.find(i => ["EQUITY","ETF","MUTUAL_FUND"].includes(i.instrument?.assetType));
@@ -332,7 +335,26 @@ function parseSchwabEquityTx(tx, accountNumber) {
     }
     txType = netAmt < 0 ? "BUY" : "SELL";
   } else {
-    txType = SCHWAB_EQUITY_TYPE_MAP[type] ?? "OTHER";
+    txType = cashType ?? SCHWAB_EQUITY_TYPE_MAP[type] ?? "OTHER";
+  }
+
+  // On a cash record the only leg is usually CURRENCY_USD, whose "quantity" is
+  // the dollar amount — not a holding.
+  if (cashType) {
+    const security = items.find(i => i.instrument?.symbol && i.instrument.assetType !== "CURRENCY");
+    return {
+      schwab_transaction_id: String(tx.activityId),
+      symbol:           security?.instrument.symbol.trim().toUpperCase() || "CASH",
+      transaction_type: txType,
+      asset_type:       "CASH",
+      quantity:         null,
+      price:            null,
+      net_amount:       Math.round(netAmt * 100) / 100,
+      trade_date:       new Date(tx.tradeDate || tx.time).toISOString(),
+      settlement_date:  settlementDate,
+      account:          accountNumber ? `Schwab ${String(accountNumber).slice(-4)}` : "Schwab",
+      description:      desc,
+    };
   }
 
   // Symbol/quantity/price come from the recognised security leg. On a TRADE that's
@@ -1324,6 +1346,12 @@ export default async function handler(req, res) {
     // Load open contracts for matching
     const openContracts = await sbGet(`contracts?select=id,stock,type,opt_type,strike,expires,qty,account,premium,date_exec,trade_rule,notes,status,schwab_transaction_id&status=eq.Open`);
 
+    // The stock/cash ledger has its own fetch window. reconcileSince only advances
+    // on runs that had new OPTION records, so cash must not depend on it.
+    const ledgerSince = broker => (sinceDateParam && !isNaN(sinceDateParam.getTime()))
+      ? sinceDateParam
+      : new Date(Date.now() - LEDGER_LOOKBACK_DAYS[broker] * 86400000);
+
     // ── Fetch Schwab ──────────────────────────────────────────────────────────
     const schwabTxs       = [];
     const schwabEquityTxs = [];
@@ -1338,19 +1366,34 @@ export default async function handler(req, res) {
       const endUTC   = new Date(new Date(today + "T05:00:00.000Z").getTime() + 86400000).toISOString();
       for (const acct of (Array.isArray(accts) ? accts : [])) {
         if (!acct.hashValue) continue;
-        // Fetch all transaction types — parsers split options vs equity downstream
-        const txData = await fetch(`${SCHWAB_BASE}/trader/v1/accounts/${acct.hashValue}/transactions?startDate=${startUTC}&endDate=${endUTC}`, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }).then(r => r.json());
-        const txList = Array.isArray(txData) ? txData : (txData?.transactions ?? []);
-        txList.forEach(tx => {
-          const p = parseSchwabTx(tx, stocksData, acct.accountNumber);
-          if (p) { schwabTxs.push(p); return; }
-          if ((tx.description || "").toUpperCase().includes("EXPIR")) {
-            console.log("[auto-import] Schwab EXPIRY raw:", JSON.stringify({ type: tx.type, desc: tx.description, netAmount: tx.netAmount, items: tx.transferItems?.map(i => ({ effect: i.positionEffect, assetType: i.instrument?.assetType, symbol: i.instrument?.underlyingSymbol })) }));
-          }
-          const eq = parseSchwabEquityTx(tx, acct.accountNumber);
-          if (eq?._anomaly) schwabEquityAnomalies.push(eq);
-          else if (eq) schwabEquityTxs.push(eq);
-        });
+        const txUrl = `${SCHWAB_BASE}/trader/v1/accounts/${acct.hashValue}/transactions`;
+        const txHeaders = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+
+        // Options
+        try {
+          const txData = await fetch(`${txUrl}?startDate=${startUTC}&endDate=${endUTC}`, { headers: txHeaders }).then(r => r.json());
+          const txList = Array.isArray(txData) ? txData : (txData?.transactions ?? []);
+          txList.forEach(tx => {
+            const p = parseSchwabTx(tx, stocksData, acct.accountNumber);
+            if (p) { schwabTxs.push(p); return; }
+            if ((tx.description || "").toUpperCase().includes("EXPIR")) {
+              console.log("[auto-import] Schwab EXPIRY raw:", JSON.stringify({ type: tx.type, desc: tx.description, netAmount: tx.netAmount, items: tx.transferItems?.map(i => ({ effect: i.positionEffect, assetType: i.instrument?.assetType, symbol: i.instrument?.underlyingSymbol })) }));
+            }
+          });
+        } catch(e) { console.warn("[auto-import] Schwab option fetch failed:", e.message); }
+
+        // Stock and cash ledger — everything that is not an option
+        try {
+          const r = await fetch(`${txUrl}?startDate=${ledgerSince("schwab").toISOString()}&endDate=${endUTC}`, { headers: txHeaders });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const txData = await r.json();
+          const txList = Array.isArray(txData) ? txData : (txData?.transactions ?? []);
+          txList.forEach(tx => {
+            const eq = parseSchwabEquityTx(tx, acct.accountNumber);
+            if (eq?._anomaly) schwabEquityAnomalies.push(eq);
+            else if (eq) schwabEquityTxs.push(eq);
+          });
+        } catch(e) { console.warn("[auto-import] Schwab ledger fetch failed:", e.message); }
       }
     } catch(e) { console.warn("[auto-import] Schwab fetch failed:", e.message); }
 
@@ -1369,22 +1412,33 @@ export default async function handler(req, res) {
       const acctData = await etradeGet("/v1/accounts/list");
       const eAccts   = acctData?.AccountListResponse?.Accounts?.Account || [];
       for (const acct of eAccts) {
-        try {
-          // Was hardcoded to "yesterday through today" — a Monday run's "yesterday" is
-          // Sunday, still missing a Friday-posted settlement. Use reconcileSince instead.
-          const fmtD  = d => `${String(d.getMonth()+1).padStart(2,"0")}${String(d.getDate()).padStart(2,"0")}${d.getFullYear()}`;
-          const data  = await etradeGet(`/v1/accounts/${acct.accountIdKey}/transactions`, {
-            startDate: fmtD(reconcileSince),
+        // Was hardcoded to "yesterday through today" — a Monday run's "yesterday" is
+        // Sunday, still missing a Friday-posted settlement. Use reconcileSince instead.
+        const fmtD = d => `${String(d.getMonth()+1).padStart(2,"0")}${String(d.getDate()).padStart(2,"0")}${d.getFullYear()}`;
+        const listSince = async since => {
+          const data = await etradeGet(`/v1/accounts/${acct.accountIdKey}/transactions`, {
+            startDate: fmtD(since),
             endDate:   fmtD(new Date()),
           });
-          const txList = data?.TransactionListResponse?.Transaction || [];
-          txList.forEach(tx => {
+          return data?.TransactionListResponse?.Transaction || [];
+        };
+        const warn = (what, e) => { if (!e.message?.includes("204")) console.warn(`[auto-import] ETrade ${what} ${acct.accountIdKey}:`, e.message); };
+
+        // Options
+        try {
+          (await listSince(reconcileSince)).forEach(tx => {
             const p = parseEtradeTx(tx, stocksData);
-            if (p) { etradeTxs.push(p); return; }
+            if (p) etradeTxs.push(p);
+          });
+        } catch(e) { warn("options", e); }
+
+        // Stock and cash ledger
+        try {
+          (await listSince(ledgerSince("etrade"))).forEach(tx => {
             const eq = parseEtradeEquityTx(tx);
             if (eq) etradeEquityTxs.push(eq);
           });
-        } catch(e) { if (!e.message?.includes("204")) console.warn(`[auto-import] ETrade ${acct.accountIdKey}:`, e.message); }
+        } catch(e) { warn("ledger", e); }
       }
     } catch(e) { console.warn("[auto-import] ETrade fetch failed:", e.message); }
 
@@ -1427,7 +1481,74 @@ export default async function handler(req, res) {
       if (!passFingerprint) console.log(`[auto-import] filtered as existing fingerprint: ${fingerprint}`);
       return passDate && passExisting && passFingerprint;
     });
-    if (!allTxs.length) return res.status(200).json({ ok: true, committed: 0, anomalies: 0, reason: "no new transactions" });
+    // ── Stock and cash ledger ─────────────────────────────────────────────────
+    // Independent of option activity. This used to sit below a "no new option
+    // transactions" return, so withdrawals, dividends, interest and stock trades
+    // were only saved when an option happened to trade, and were lost for good
+    // once they fell out of the fetch window.
+    const fetchedLedger = [...schwabEquityTxs, ...etradeEquityTxs];
+    let unrecorded = new Set();
+    if (fetchedLedger.length) {
+      try {
+        // Only rows around the fetched dates matter, which also keeps this well
+        // under PostgREST's row cap as the table grows.
+        const floor = new Date(Math.min(...fetchedLedger.map(r => +new Date(r.trade_date))) - 3 * 86400000).toISOString();
+        const recorded = await sbGet(
+          `stock_transactions?select=schwab_transaction_id,symbol,transaction_type,trade_date,net_amount,account&trade_date=gte.${floor}`
+        );
+        // Without the recorded rows nothing can be de-duplicated — save nothing
+        // and let the next run retry.
+        if (!Array.isArray(recorded)) throw new Error(JSON.stringify(recorded));
+        unrecorded = new Set(selectUnrecordedLedgerRows(fetchedLedger, recorded));
+      } catch(e) { console.warn("[auto-import] ledger lookup failed:", e.message); }
+    }
+    for (const list of [schwabEquityTxs, etradeEquityTxs]) {
+      list.splice(0, list.length, ...list.filter(r => unrecorded.has(r)));
+    }
+
+    const equityImportedRows = [];
+    const saveLedgerRows = async rows => {
+      for (const eq of rows) {
+        try {
+          const saved = await sbPost("stock_transactions?on_conflict=schwab_transaction_id", eq, "resolution=ignore-duplicates,return=representation");
+          if (Array.isArray(saved) && !saved.length) continue; // id already recorded
+          equityImportedRows.push(eq);
+          console.log(`[auto-import] equity imported: ${eq.transaction_type} ${eq.symbol || "(no symbol)"} $${eq.net_amount} (${eq.account})`);
+        } catch(e) {
+          console.warn(`[auto-import] equity insert failed for ${eq.schwab_transaction_id}:`, e.message);
+        }
+      }
+    };
+
+    // One notification per run for whatever the ledger gained
+    const notifyLedger = async () => {
+      const n = equityImportedRows.length;
+      if (!n) return;
+      const preview = equityImportedRows.slice(0, 5)
+        .map(eq => `${eq.transaction_type}${eq.symbol ? " " + eq.symbol : ""}: $${Math.abs(eq.net_amount).toFixed(2)} (${eq.account})`)
+        .join("\n");
+      const suffix = n > 5 ? `\n…+${n - 5} more` : "";
+      try {
+        await sendPushover(`📊 ${n} equity transaction${n > 1 ? "s" : ""} imported`, preview + suffix, `${APP_URL}/?tab=import`, 0);
+      } catch(e) { console.warn("[auto-import] ledger notification failed:", e.message); }
+    };
+
+    // Cash records are saved first, so nothing in the option processing below can
+    // stop them. Buys and sells wait for assignment matching.
+    for (const list of [schwabEquityTxs, etradeEquityTxs]) {
+      await saveLedgerRows(list.filter(r => !isTradeRow(r)));
+      list.splice(0, list.length, ...list.filter(isTradeRow));
+    }
+
+    const hasNewOptions = allTxs.length > 0;
+    const hasNewTrades  = schwabEquityTxs.length + etradeEquityTxs.length > 0;
+    if (!hasNewOptions && !hasNewTrades && !schwabEquityAnomalies.length) {
+      await notifyLedger();
+      return res.status(200).json({
+        ok: true, committed: 0, anomalies: 0, equityImported: equityImportedRows.length,
+        ...(equityImportedRows.length ? {} : { reason: "no new transactions" }),
+      });
+    }
 
     const committed       = [];
     const anomalies       = [];
@@ -1731,8 +1852,10 @@ export default async function handler(req, res) {
       // Fallback: option simply past expiry, ITM, no assignment transaction ever
       // matched (e.g. the equity leg hasn't posted yet, or never surfaces via the
       // transactions API). Covers both puts and calls via isOptionPastExpiryITM.
+      // It closes contracts on inference alone, so it still runs only alongside
+      // new option activity — not merely because a stock trade arrived.
       const todayForExpiry = new Date().toLocaleString("en-CA", { timeZone: "America/New_York" }).slice(0, 10);
-      for (const option of [...openPutsForAssignment, ...openCallsForAssignment]) {
+      for (const option of hasNewOptions ? [...openPutsForAssignment, ...openCallsForAssignment] : []) {
         const currentPrice = stocksData?.[option.stock?.toUpperCase()]?.currentPrice ?? null;
         if (!isOptionPastExpiryITM(option, currentPrice, todayForExpiry)) continue;
         try {
@@ -1767,75 +1890,25 @@ export default async function handler(req, res) {
       }
     } catch(e) { console.warn("[auto-import] option assignment detection failed:", e.message); }
 
-    // ── Import equity transactions ────────────────────────────────────────────
-    let equityImported    = 0;
-    const equityImportedRows = [];
-    // Both brokers — ETrade equity is no longer blanket-excluded (see fetch block
-    // above, P11); it's tagged via `account` instead, same as everywhere else.
+    // ── Import the remaining stock trades ─────────────────────────────────────
+    // Whatever assignment matching did not claim. Both brokers — ETrade equity is
+    // tagged via `account` rather than excluded (see fetch block above, P11).
     const allEquityTxs   = [...schwabEquityTxs, ...etradeEquityTxs];
-    if (allEquityTxs.length) {
-      try {
-        // Load existing stock_transaction IDs + composite fingerprints for dedup
-        const existingStockTxs = await sbGet(
-          `stock_transactions?select=schwab_transaction_id,symbol,transaction_type,trade_date,net_amount,account&trade_date=gte.${CUTOVER_DATE}T00:00:00Z`
-        );
-        const existingStockIds = new Set(
-          (Array.isArray(existingStockTxs) ? existingStockTxs : [])
-            .map(r => String(r.schwab_transaction_id))
-            .filter(Boolean)
-        );
-        // Composite fingerprint: symbol|type|YYYY-MM-DD|rounded_cents_amount|account
-        const makeEquityFP = r => {
-          const dateStr = r.trade_date
-            ? new Date(r.trade_date).toLocaleString("en-CA", { timeZone: "America/New_York" }).slice(0, 10)
-            : "";
-          return `${r.symbol || ""}|${r.transaction_type}|${dateStr}|${Math.round(Math.abs(+(r.net_amount || 0)) * 100)}|${r.account}`;
-        };
-        const existingEquityFPs = new Set(
-          (Array.isArray(existingStockTxs) ? existingStockTxs : []).map(makeEquityFP)
-        );
-
-        for (const eq of allEquityTxs) {
-          const idStr = String(eq.schwab_transaction_id);
-          if (existingStockIds.has(idStr)) continue;   // skip silently — already imported
-          if (existingEquityFPs.has(makeEquityFP(eq))) continue; // skip silently — fingerprint match
-          try {
-            await sbPost("stock_transactions", eq, "resolution=ignore-duplicates");
-            equityImported++;
-            equityImportedRows.push(eq);
-            existingStockIds.add(idStr);
-            existingEquityFPs.add(makeEquityFP(eq));
-            console.log(`[auto-import] equity imported: ${eq.transaction_type} ${eq.symbol || "(no symbol)"} $${eq.net_amount} (${eq.account})`);
-          } catch(e) {
-            console.warn(`[auto-import] equity insert failed for ${idStr}:`, e.message);
-          }
-        }
-
-        // Daily summary Pushover — one notification per run if anything was imported
-        if (equityImported > 0) {
-          const preview = equityImportedRows.slice(0, 5)
-            .map(eq => `${eq.transaction_type}${eq.symbol ? " " + eq.symbol : ""}: $${Math.abs(eq.net_amount).toFixed(2)} (${eq.account})`)
-            .join("\n");
-          const suffix = equityImported > 5 ? `\n…+${equityImported - 5} more` : "";
-          await sendPushover(
-            `📊 ${equityImported} equity transaction${equityImported > 1 ? "s" : ""} imported`,
-            preview + suffix,
-            `${APP_URL}/?tab=import`,
-            0
-          );
-        }
-      } catch(e) {
-        console.warn("[auto-import] equity import block failed:", e.message);
-      }
-    }
+    await saveLedgerRows(allEquityTxs);
+    await notifyLedger();
+    const equityImported = equityImportedRows.length;
 
     // ── Ecosystem heartbeat ──────────────────────────────────────────────────────
+    // last_run_at is also where the next OPTION fetch starts, so it moves only on
+    // runs with new option records, as before.
     const now = new Date().toISOString();
-    await fetch(`${SUPABASE_URL}/rest/v1/ecosystem_heartbeat?on_conflict=agent_name`, {
-      method: "POST",
-      headers: { ...sbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify({ agent_name: "auto-import", last_run_at: now, status: "ok", notes: `${committed.length} committed, ${anomalies.length} anomalies, ${equityImported} equity`, updated_at: now }),
-    }).catch(e => console.warn("[heartbeat] write failed:", e.message));
+    if (hasNewOptions) {
+      await fetch(`${SUPABASE_URL}/rest/v1/ecosystem_heartbeat?on_conflict=agent_name`, {
+        method: "POST",
+        headers: { ...sbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify({ agent_name: "auto-import", last_run_at: now, status: "ok", notes: `${committed.length} committed, ${anomalies.length} anomalies, ${equityImported} equity`, updated_at: now }),
+      }).catch(e => console.warn("[heartbeat] write failed:", e.message));
+    }
 
     return res.status(200).json({
       ok: true,
