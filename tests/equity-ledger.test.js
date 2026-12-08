@@ -110,7 +110,7 @@ describe("api/auto-import.js — sinceDate backfill override", () => {
 
   it("falls back to the normal heartbeat-based window when sinceDate is absent or invalid", () => {
     const block = autoImportSrc.split("const sinceDateParam")[1]?.split("// Load stocks_data")[0] || "";
-    expect(block).toContain("computeReconcileWindowStart(heartbeatRows?.[0]?.last_run_at, new Date(), 10)");
+    expect(block).toContain("computeReconcileWindowStart(brokerLastRunAt(heartbeatRows, broker), new Date(), 10)");
   });
 
   it("documents the broker API lookback limit rather than silently pretending it's unlimited", () => {
